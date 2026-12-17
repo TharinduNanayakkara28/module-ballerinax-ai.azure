@@ -679,6 +679,12 @@ class ResponsesChunkIterator {
         if self.done {
             return ();
         }
+        if self.completed {
+            // The terminal event was already delivered. Nothing follows it, so do not wait for the server to
+            // close the connection: it may hold it open, and the caller would wait for the client timeout.
+            self.finish();
+            return ();
+        }
         while true {
             record {|http:SseEvent value;|}|error? event = self.sseStream.next();
             if event is () {

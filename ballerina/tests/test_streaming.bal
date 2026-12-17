@@ -16,6 +16,7 @@
 
 import ballerina/ai;
 import ballerina/test;
+import ballerina/time;
 
 // Streaming is exercised against both surfaces `chatAsStream`/`generateAsStream` support: the legacy
 // (deployment-scoped, `api-version` query parameter) route and the v1 GA (`/v1`, deployment sent as `model`)
@@ -202,6 +203,22 @@ function drainTextAndError(stream<ai:ChatMessageChunk, ai:Error?> chunks) return
         }
         text += next.value.content ?: "";
     }
+}
+
+// `response.completed` is the last event of a Responses stream. A server or proxy that keeps the connection open
+// after it must not leave the caller waiting for the client timeout: the stream ends at the terminal event.
+@test:Config
+function testResponsesStreamEndsAtTheTerminalEventWithoutWaitingForTheServer() returns error? {
+    OpenAiModelProvider provider =
+        check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_HOLD_OPEN_DEPLOYMENT);
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
+        check provider->chatAsStream({role: ai:USER, content: "Say hello."});
+    time:Utc startedAt = time:utcNow();
+    ai:ChatMessageChunk[] chunks = check collectChunks(chunkStream);
+    decimal seconds = time:utcDiffSeconds(time:utcNow(), startedAt);
+    test:assertEquals(joinContent(chunks), STREAMING_CONTENT_TEXT);
+    test:assertEquals(finalFinishReason(chunks), ai:STOP);
+    test:assertTrue(seconds < 10d, string `The stream waited ${seconds}s for the server to close the connection`);
 }
 
 // A stream that ends with neither a finish reason nor `[DONE]` was cut short, so it must not be handed to the

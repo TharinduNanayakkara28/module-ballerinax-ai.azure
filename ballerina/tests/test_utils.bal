@@ -15,6 +15,7 @@
 // under the License.
 
 import ballerina/http;
+import ballerina/lang.runtime;
 
 isolated function getExpectedParameterSchema(string message) returns map<json> {
     if message.startsWith("Evaluate this") {
@@ -328,6 +329,31 @@ isolated function getPlainTextStreamingChunkEvents() returns http:SseEvent[] => 
     {data: PLAIN_TEXT_FRAME}
 ];
 
+// Serves its events and then holds the connection open without sending anything more, as a server or proxy that
+// keeps the connection alive after the response is complete does. Reading past the last event blocks until the
+// client times out.
+isolated class HoldOpenEventStream {
+    private final readonly & http:SseEvent[] events;
+    private int position = 0;
+
+    isolated function init(http:SseEvent[] events) {
+        self.events = events.cloneReadOnly();
+    }
+
+    public isolated function next() returns record {|http:SseEvent value;|}|error? {
+        int index;
+        lock {
+            index = self.position;
+            self.position += 1;
+        }
+        if index < self.events.length() {
+            return {value: self.events[index]};
+        }
+        runtime:sleep(30);
+        return ();
+    }
+}
+
 // A Responses stream that stops part-way: some text, but no `response.completed`.
 isolated function getResponsesStreamTruncatedEvents() returns http:SseEvent[] => toSseEvents([
     {'type: "response.output_item.added", output_index: 0, item: {'type: "message", id: "msg_1"}},
@@ -434,6 +460,7 @@ const RESPONSES_STREAM_TOOLS_DEPLOYMENT = "responses-streaming-tools";
 const RESPONSES_STREAM_FAILED_DEPLOYMENT = "responses-streaming-failed";
 const RESPONSES_STREAM_INCOMPLETE_DEPLOYMENT = "responses-streaming-incomplete";
 const RESPONSES_STREAM_ERROR_DEPLOYMENT = "responses-streaming-error";
+const RESPONSES_STREAM_HOLD_OPEN_DEPLOYMENT = "responses-streaming-holdopen";
 const RESPONSES_STREAM_TRUNCATED_DEPLOYMENT = "responses-streaming-truncated";
 const RESPONSES_STREAM_PLAIN_TEXT_DEPLOYMENT = "responses-streaming-plaintext";
 

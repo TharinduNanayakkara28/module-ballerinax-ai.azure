@@ -201,6 +201,9 @@ function handleResponsesStream(map<json> payload) returns stream<http:SseEvent, 
     if model == RESPONSES_STREAM_ERROR_DEPLOYMENT {
         return getResponsesStreamErrorEvents().toStream();
     }
+    if model == RESPONSES_STREAM_HOLD_OPEN_DEPLOYMENT {
+        return new stream<http:SseEvent, error?>(new HoldOpenEventStream(getResponsesStreamEvents()));
+    }
     if model == RESPONSES_STREAM_TRUNCATED_DEPLOYMENT {
         return getResponsesStreamTruncatedEvents().toStream();
     }
