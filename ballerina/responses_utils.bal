@@ -414,7 +414,8 @@ isolated function postResponsesStream(http:Client streamClient, boolean useV1, s
     map<string> headers = check authHeaders(auth);
     http:Response|error response;
     if useV1 {
-        response = streamClient->post(v1Path("/responses", v1ApiVersion), request.toJson(), headers);
+        // The same serialization as the non-streaming v1 path (and the generated connector).
+        response = streamClient->post(v1Path("/responses", v1ApiVersion), jsondata:toJson(request), headers);
     } else {
         response = streamClient->post(string `/responses?api-version=${apiVersion ?: ""}`, request.toJson(),
                 headers);
