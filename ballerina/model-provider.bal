@@ -173,7 +173,7 @@ public isolated client class OpenAiModelProvider {
         if self.apiType == CHAT_COMPLETIONS {
             return self.chatAsStreamViaChatCompletions(messages, tools, stop);
         }
-        return self.chatAsStreamViaResponses(messages, tools, stop);
+        return self.chatAsStreamViaResponses(messages, tools, stop, true);
     }
 
     # Creates and populates the chat span for a streaming request, mirroring what `chat` records for a
@@ -251,7 +251,7 @@ public isolated client class OpenAiModelProvider {
     }
 
     private isolated function chatAsStreamViaResponses(ai:ChatMessage[]|ai:ChatUserMessage messages,
-            ai:ChatCompletionFunctions[] tools, string? stop) returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+            ai:ChatCompletionFunctions[] tools, string? stop, boolean requestReasoningSummary) returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
         observe:ChatSpan span = self.openChatStreamSpan(messages, tools, stop);
         [responses:OpenAIInputItem[], string?]|ai:Error responseInput = convertToResponsesInput(messages);
         if responseInput is ai:Error {
@@ -287,11 +287,21 @@ public isolated client class OpenAiModelProvider {
             // all; without it the stream carries no reasoning fragments and `delta.reasoning` stays empty, while
             // the Chat Completions path streams them via `reasoning_content`. `auto` lets the deployment pick
             // the summary detail it supports rather than forcing one it may reject.
-            request.reasoning = {effort: reasoningEffort, summary: "auto"};
+            request.reasoning = requestReasoningSummary
+                ? {effort: reasoningEffort, summary: "auto"}
+                : {effort: reasoningEffort};
         }
 
         stream<http:SseEvent, error?>|ai:Error sseStream = postResponsesStream(self.streamClient,
                 self.useV1, self.auth, self.apiVersion, self.v1ApiVersion, request);
+        if sseStream is ai:Error && requestReasoningSummary && reasoningEffort is ReasoningEffort
+                && isReasoningSummaryRejection(sseStream) {
+            // Reasoning summaries are not available to every deployment or subscription. The summary is a
+            // nicety, so one that cannot have it still gets its answer, as `chat` does.
+            request.reasoning = {effort: reasoningEffort};
+            sseStream = postResponsesStream(self.streamClient, self.useV1, self.auth, self.apiVersion,
+                    self.v1ApiVersion, request);
+        }
         if sseStream is ai:Error {
             span.close(sseStream);
             return sseStream;
@@ -306,7 +316,15 @@ public isolated client class OpenAiModelProvider {
     # + prompt - The prompt to use in the chat request
     # + return - A stream of text fragments, or an error if generation fails
     isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
-        stream<ai:ChatMessageChunk, ai:Error?> chunks = check self->chatAsStream({role: ai:USER, content: prompt});
+        ai:ChatUserMessage message = {role: ai:USER, content: prompt};
+        // Only the answer text is streamed back, so a reasoning summary would be paid for and discarded.
+        stream<ai:ChatMessageChunk, ai:Error?>|ai:Error chunksOrError;
+        if self.apiType == RESPONSES {
+            chunksOrError = self.chatAsStreamViaResponses(message, [], (), false);
+        } else {
+            chunksOrError = self->chatAsStream(message);
+        }
+        stream<ai:ChatMessageChunk, ai:Error?> chunks = check chunksOrError;
         return new stream<string, ai:Error?>(new ChunkTextIterator(chunks));
     }
 

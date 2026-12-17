@@ -188,12 +188,18 @@ function handleResponsesStream(map<json> payload) returns stream<http:SseEvent, 
     test:assertEquals(payload["stream"], true, "Responses stream: 'stream' must be true on the wire");
     json model = payload["model"];
     test:assertTrue(model is string, "Responses stream: the deployment must be sent as 'model' in the body");
-    // The Responses API emits reasoning fragments only when a summary is requested alongside the effort, so a
-    // provider that sets `reasoning.effort` without `reasoning.summary` would silently never stream reasoning.
-    json reasoning = payload["reasoning"];
-    if reasoning is map<json> && reasoning.hasKey("effort") {
-        test:assertTrue(reasoning.hasKey("summary"),
-                "Responses stream: 'reasoning.summary' must accompany 'reasoning.effort' to get reasoning deltas");
+    // The Responses API emits reasoning fragments only when a summary is requested alongside the effort. Whether a
+    // request asked for one is recorded, so a test can assert it per method: `chatAsStream` asks, `generateAsStream`
+    // (which drops the reasoning) does not.
+    recordReasoning(model is string ? model : "", payload["reasoning"]);
+    if model == RESPONSES_STREAM_SUMMARY_REJECTED_DEPLOYMENT {
+        json reasoning = payload["reasoning"];
+        if reasoning is map<json> && reasoning.hasKey("summary") {
+            return buildSummaryRejectedResponse();
+        }
+    }
+    if model == RESPONSES_STREAM_BAD_REQUEST_DEPLOYMENT {
+        return buildUnsupportedParameterResponse();
     }
     if model == RESPONSES_STREAM_TOOLS_DEPLOYMENT {
         return getResponsesStreamToolCallEvents().toStream();
@@ -234,6 +240,42 @@ function buildStreamingRejectedResponse() returns http:Response {
             'type: "invalid_request_error"
         }
     });
+    return response;
+}
+
+// The `reasoning` object each streaming Responses request sent, keyed by deployment (the last one wins).
+isolated map<json> recordedReasoning = {};
+
+isolated function recordReasoning(string deployment, json reasoning) {
+    lock {
+        recordedReasoning[deployment] = reasoning.clone();
+    }
+}
+
+isolated function getRecordedReasoning(string deployment) returns json {
+    lock {
+        return recordedReasoning[deployment].clone();
+    }
+}
+
+// Azure rejecting a request that asks for a reasoning summary (not every deployment or subscription can have one).
+function buildSummaryRejectedResponse() returns http:Response {
+    http:Response response = new;
+    response.statusCode = http:STATUS_BAD_REQUEST;
+    response.setJsonPayload({
+        'error: {
+            code: "invalid_request",
+            message: "Your organization must be verified to generate reasoning summaries."
+        }
+    });
+    return response;
+}
+
+// A 400 that has nothing to do with the reasoning summary.
+function buildUnsupportedParameterResponse() returns http:Response {
+    http:Response response = new;
+    response.statusCode = http:STATUS_BAD_REQUEST;
+    response.setJsonPayload({'error: {code: "unsupported_parameter", message: "Unsupported parameter: 'max_output_tokens'."}});
     return response;
 }
 

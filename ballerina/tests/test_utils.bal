@@ -461,6 +461,8 @@ const RESPONSES_STREAM_FAILED_DEPLOYMENT = "responses-streaming-failed";
 const RESPONSES_STREAM_INCOMPLETE_DEPLOYMENT = "responses-streaming-incomplete";
 const RESPONSES_STREAM_ERROR_DEPLOYMENT = "responses-streaming-error";
 const RESPONSES_STREAM_HOLD_OPEN_DEPLOYMENT = "responses-streaming-holdopen";
+const RESPONSES_STREAM_SUMMARY_REJECTED_DEPLOYMENT = "responses-streaming-summary-rejected";
+const RESPONSES_STREAM_BAD_REQUEST_DEPLOYMENT = "responses-streaming-bad-request";
 const RESPONSES_STREAM_TRUNCATED_DEPLOYMENT = "responses-streaming-truncated";
 const RESPONSES_STREAM_PLAIN_TEXT_DEPLOYMENT = "responses-streaming-plaintext";
 

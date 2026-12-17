@@ -250,6 +250,66 @@ function testStreamingUnsupportedHintAppliesOnlyToTheKnownRejection() {
     test:assertFalse(isStreamingUnsupportedRejection(500, "Stream processing failed."));
 }
 
+// `chatAsStream` asks for a reasoning summary alongside the effort (without one the Responses API streams no
+// reasoning), but `generateAsStream` drops the reasoning, so it must not pay for a summary nobody reads.
+@test:Config
+function testResponsesChatAsStreamRequestsAReasoningSummary() returns error? {
+    OpenAiModelProvider provider = check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_DEPLOYMENT);
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
+        check provider->chatAsStream({role: ai:USER, content: "Say hello."});
+    _ = check collectChunks(chunkStream);
+    json reasoning = getRecordedReasoning(RESPONSES_STREAM_DEPLOYMENT);
+    test:assertTrue(reasoning is map<json> && reasoning["summary"] == "auto",
+            string `chatAsStream must request a reasoning summary: ${reasoning.toJsonString()}`);
+}
+
+@test:Config
+function testResponsesGenerateAsStreamDoesNotRequestAReasoningSummary() returns error? {
+    OpenAiModelProvider provider = check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_DEPLOYMENT);
+    stream<string, ai:Error?> textStream = check provider->generateAsStream(`Say hello.`);
+    check from string _ in textStream
+        do {
+        };
+    json reasoning = getRecordedReasoning(RESPONSES_STREAM_DEPLOYMENT);
+    test:assertTrue(reasoning is map<json> && reasoning.hasKey("effort") && !reasoning.hasKey("summary"),
+            string `generateAsStream must send the effort but no summary: ${reasoning.toJsonString()}`);
+}
+
+// A deployment or subscription that cannot have a reasoning summary rejects the request. The summary is a nicety,
+// so `chatAsStream` repeats the request without it and the caller still gets the answer, as `chat` does.
+@test:Config
+function testResponsesChatAsStreamRetriesWithoutAReasoningSummaryWhenRejected() returns error? {
+    OpenAiModelProvider provider =
+        check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_SUMMARY_REJECTED_DEPLOYMENT);
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
+        check provider->chatAsStream({role: ai:USER, content: "Say hello."});
+    ai:ChatMessageChunk[] chunks = check collectChunks(chunkStream);
+    test:assertEquals(joinContent(chunks), STREAMING_CONTENT_TEXT);
+    json reasoning = getRecordedReasoning(RESPONSES_STREAM_SUMMARY_REJECTED_DEPLOYMENT);
+    test:assertTrue(reasoning is map<json> && !reasoning.hasKey("summary"), "The retry must not ask for a summary");
+}
+
+// Only a rejection about the summary is retried; any other 400 is the caller's to see.
+@test:Config
+function testResponsesChatAsStreamDoesNotRetryOtherBadRequests() returns error? {
+    OpenAiModelProvider provider = check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_BAD_REQUEST_DEPLOYMENT);
+    stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result =
+        provider->chatAsStream({role: ai:USER, content: "Say hello."});
+    test:assertTrue(result is ai:Error, "An unrelated 400 must fail the call");
+    test:assertTrue((<ai:Error>result).message().includes("Unsupported parameter"),
+            string `Unexpected message: ${(<ai:Error>result).message()}`);
+}
+
+@test:Config
+function testIsReasoningSummaryRejection() {
+    test:assertTrue(isReasoningSummaryRejection(error ai:LlmConnectionError(
+            "Azure OpenAI rejected the streaming Responses request (HTTP 400): reasoning summaries are not enabled.")));
+    test:assertFalse(isReasoningSummaryRejection(error ai:LlmConnectionError(
+            "Azure OpenAI rejected the streaming Responses request (HTTP 400): Unsupported parameter.")));
+    test:assertFalse(isReasoningSummaryRejection(error ai:LlmConnectionError(
+            "Azure OpenAI rejected the streaming Responses request (HTTP 500): summaries unavailable.")));
+}
+
 // `response.completed` is the last event of a Responses stream. A server or proxy that keeps the connection open
 // after it must not leave the caller waiting for the client timeout: the stream ends at the terminal event.
 @test:Config

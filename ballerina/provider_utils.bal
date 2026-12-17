@@ -570,6 +570,16 @@ isolated function extractAzureErrorMessage(http:Response response) returns strin
 
 const MAX_ERROR_DATA_LENGTH = 200;
 
+# Tells whether Azure rejected a streaming Responses request because it asked for a reasoning summary, which not
+# every deployment or subscription can have.
+#
+# + err - The error from opening the stream
+# + return - `true` for a 400 whose message is about reasoning summaries
+isolated function isReasoningSummaryRejection(ai:Error err) returns boolean {
+    string message = err.message().toLowerAscii();
+    return message.includes("http 400") && message.includes("summar");
+}
+
 # Shortens event data for use inside an error message.
 #
 # + data - The event data
