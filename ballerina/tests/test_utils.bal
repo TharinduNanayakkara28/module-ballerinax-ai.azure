@@ -313,6 +313,33 @@ isolated function getMalformedStreamingChunkEvents() returns http:SseEvent[] => 
     {data: "[DONE]"}
 ];
 
+// A stream that stops part-way: some content, but neither a finish reason nor `[DONE]`.
+isolated function getTruncatedStreamingChunkEvents() returns http:SseEvent[] => [
+    {data: {id: "chunk-1", 'object: "chat.completion.chunk", model: "gpt-4o",
+            choices: [{index: 0, delta: {role: "assistant", content: "Partial"}}]}.toJsonString()}
+];
+
+// A frame whose `data` is plain text rather than JSON, as a gateway or proxy in front of Azure may send.
+const PLAIN_TEXT_FRAME = "upstream connect error or disconnect/reset before headers";
+
+isolated function getPlainTextStreamingChunkEvents() returns http:SseEvent[] => [
+    {data: {id: "chunk-1", 'object: "chat.completion.chunk", model: "gpt-4o",
+            choices: [{index: 0, delta: {role: "assistant", content: "Partial"}}]}.toJsonString()},
+    {data: PLAIN_TEXT_FRAME}
+];
+
+// A Responses stream that stops part-way: some text, but no `response.completed`.
+isolated function getResponsesStreamTruncatedEvents() returns http:SseEvent[] => toSseEvents([
+    {'type: "response.output_item.added", output_index: 0, item: {'type: "message", id: "msg_1"}},
+    {'type: "response.output_text.delta", item_id: "msg_1", delta: "Partial"}
+]);
+
+isolated function getResponsesStreamPlainTextEvents() returns http:SseEvent[] =>
+    [...toSseEvents([
+        {'type: "response.output_item.added", output_index: 0, item: {'type: "message", id: "msg_1"}},
+        {'type: "response.output_text.delta", item_id: "msg_1", delta: "Partial"}
+    ]), {data: PLAIN_TEXT_FRAME}];
+
 // A sequence with an Azure content-filter annotation: a choice that carries `content_filter_results` and no
 // `delta` at all. It is not an error and carries nothing for the caller, so the text on either side must still
 // arrive and the stream must still finish.
@@ -407,6 +434,8 @@ const RESPONSES_STREAM_TOOLS_DEPLOYMENT = "responses-streaming-tools";
 const RESPONSES_STREAM_FAILED_DEPLOYMENT = "responses-streaming-failed";
 const RESPONSES_STREAM_INCOMPLETE_DEPLOYMENT = "responses-streaming-incomplete";
 const RESPONSES_STREAM_ERROR_DEPLOYMENT = "responses-streaming-error";
+const RESPONSES_STREAM_TRUNCATED_DEPLOYMENT = "responses-streaming-truncated";
+const RESPONSES_STREAM_PLAIN_TEXT_DEPLOYMENT = "responses-streaming-plaintext";
 
 const RESPONSES_STREAM_ID = "resp_stream_1";
 const RESPONSES_STREAM_FAILURE_MESSAGE = "The request was blocked by the content filter.";

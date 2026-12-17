@@ -189,6 +189,100 @@ function assertChatStreamRejectedForGpt5Series(OpenAiModelProvider provider) ret
             string `expected a hint pointing at the Responses API: ${message}`);
 }
 
+// Drains a chunk stream, keeping the text that arrived and the error that ended it, if any.
+function drainTextAndError(stream<ai:ChatMessageChunk, ai:Error?> chunks) returns [string, ai:Error?] {
+    string text = "";
+    while true {
+        record {|ai:ChatMessageChunk value;|}|ai:Error? next = chunks.next();
+        if next is () {
+            return [text, ()];
+        }
+        if next is ai:Error {
+            return [text, next];
+        }
+        text += next.value.content ?: "";
+    }
+}
+
+// A stream that ends with neither a finish reason nor `[DONE]` was cut short, so it must not be handed to the
+// caller as a normal completion; the text that did arrive is still delivered first.
+@test:Config
+function testChatStreamTruncatedStreamIsAnErrorLegacy() returns error? {
+    check assertTruncatedStreamIsAnError(check new (SERVICE_URL, API_KEY, TRUNCATED_STREAM_DEPLOYMENT, API_VERSION));
+}
+
+@test:Config
+function testChatStreamTruncatedStreamIsAnErrorV1() returns error? {
+    check assertTruncatedStreamIsAnError(check new (SERVICE_URL_V1, API_KEY, TRUNCATED_STREAM_DEPLOYMENT));
+}
+
+@test:Config
+function testResponsesStreamTruncatedStreamIsAnError() returns error? {
+    check assertTruncatedStreamIsAnError(
+        check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_TRUNCATED_DEPLOYMENT));
+}
+
+function assertTruncatedStreamIsAnError(OpenAiModelProvider provider) returns error? {
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
+        check provider->chatAsStream({role: ai:USER, content: "Say hello."});
+    [string, ai:Error?] [text, failure] = drainTextAndError(chunkStream);
+    test:assertEquals(text, "Partial", "The text received before the cut-off must still be delivered");
+    test:assertTrue(failure is ai:LlmInvalidResponseError, "A truncated stream must fail, not look complete");
+    test:assertTrue((<ai:Error>failure).message().includes("ended before the response was complete"),
+            string `Unexpected message: ${(<ai:Error>failure).message()}`);
+}
+
+@test:Config
+function testGenerateAsStreamTruncatedStreamIsAnError() returns error? {
+    OpenAiModelProvider provider = check new (SERVICE_URL_V1, API_KEY, TRUNCATED_STREAM_DEPLOYMENT);
+    stream<string, ai:Error?> textStream = check provider->generateAsStream(`Say hello.`);
+    string[] fragments = [];
+    ai:Error? failure = ();
+    while true {
+        record {|string value;|}|ai:Error? next = textStream.next();
+        if next is () {
+            break;
+        }
+        if next is ai:Error {
+            failure = next;
+            break;
+        }
+        fragments.push(next.value);
+    }
+    test:assertEquals(fragments, ["Partial"]);
+    test:assertTrue(failure is ai:Error, "The truncation must be reported after the partial text");
+}
+
+// A plain-text frame must be reported with the text the server sent, not with the JSON parser's internal error
+// name, and with the reason in the message: a query expression over the stream surfaces an error's cause.
+@test:Config
+function testChatStreamPlainTextFrameReportsThePayloadLegacy() returns error? {
+    check assertPlainTextFrameReportsThePayload(
+        check new (SERVICE_URL, API_KEY, PLAIN_TEXT_STREAM_DEPLOYMENT, API_VERSION));
+}
+
+@test:Config
+function testChatStreamPlainTextFrameReportsThePayloadV1() returns error? {
+    check assertPlainTextFrameReportsThePayload(check new (SERVICE_URL_V1, API_KEY, PLAIN_TEXT_STREAM_DEPLOYMENT));
+}
+
+@test:Config
+function testResponsesStreamPlainTextFrameReportsThePayload() returns error? {
+    check assertPlainTextFrameReportsThePayload(
+        check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_PLAIN_TEXT_DEPLOYMENT));
+}
+
+function assertPlainTextFrameReportsThePayload(OpenAiModelProvider provider) returns error? {
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
+        check provider->chatAsStream({role: ai:USER, content: "Say hello."});
+    [string, ai:Error?] [_, failure] = drainTextAndError(chunkStream);
+    test:assertTrue(failure is ai:LlmInvalidResponseError, "A non-JSON frame is an invalid response");
+    string message = (<ai:Error>failure).message();
+    test:assertTrue(message.includes(PLAIN_TEXT_FRAME), string `The server's text must be in the message: ${message}`);
+    test:assertFalse(message.includes("FromJsonStringError"), string `The parser's error name leaked: ${message}`);
+    test:assertTrue((<ai:Error>failure).cause() is (), "The reason belongs in the message, not in a cause");
+}
+
 // A choice with no `delta` (Azure's content-filter annotation chunks) is well-formed and must not end the stream.
 @test:Config
 function testChatStreamToleratesAChoiceWithNoDeltaLegacy() returns error? {

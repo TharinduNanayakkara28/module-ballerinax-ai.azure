@@ -43,6 +43,8 @@ const int CUSTOM_MAX_TOKENS = 1234;
 const MALFORMED_STREAM_DEPLOYMENT = "streaming-malformed";
 const TOOL_STREAM_DEPLOYMENT = "streaming-tools";
 const NO_DELTA_STREAM_DEPLOYMENT = "streaming-nodelta";
+const TRUNCATED_STREAM_DEPLOYMENT = "streaming-truncated";
+const PLAIN_TEXT_STREAM_DEPLOYMENT = "streaming-plaintext";
 
 // The reasoning-effort values accepted by the Azure OpenAI specification.
 final readonly & string[] VALID_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"];
@@ -165,6 +167,12 @@ function selectChatStreamEvents(string deploymentId) returns http:SseEvent[] {
     if deploymentId == NO_DELTA_STREAM_DEPLOYMENT {
         return getNoDeltaStreamingChunkEvents();
     }
+    if deploymentId == TRUNCATED_STREAM_DEPLOYMENT {
+        return getTruncatedStreamingChunkEvents();
+    }
+    if deploymentId == PLAIN_TEXT_STREAM_DEPLOYMENT {
+        return getPlainTextStreamingChunkEvents();
+    }
     return getStreamingChunkEvents();
 }
 
@@ -192,6 +200,12 @@ function handleResponsesStream(map<json> payload) returns stream<http:SseEvent, 
     }
     if model == RESPONSES_STREAM_ERROR_DEPLOYMENT {
         return getResponsesStreamErrorEvents().toStream();
+    }
+    if model == RESPONSES_STREAM_TRUNCATED_DEPLOYMENT {
+        return getResponsesStreamTruncatedEvents().toStream();
+    }
+    if model == RESPONSES_STREAM_PLAIN_TEXT_DEPLOYMENT {
+        return getResponsesStreamPlainTextEvents().toStream();
     }
     return getResponsesStreamEvents().toStream();
 }

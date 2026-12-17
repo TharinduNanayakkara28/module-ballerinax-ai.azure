@@ -552,6 +552,20 @@ isolated function extractAzureErrorMessage(http:Response response) returns strin
     return body;
 }
 
+const MAX_ERROR_DATA_LENGTH = 200;
+
+# Shortens event data for use inside an error message.
+#
+# + data - The event data
+# + return - The data, trimmed and capped at `MAX_ERROR_DATA_LENGTH` characters
+isolated function truncateForMessage(string data) returns string {
+    string trimmed = data.trim();
+    if trimmed.length() <= MAX_ERROR_DATA_LENGTH {
+        return trimmed;
+    }
+    return trimmed.substring(0, MAX_ERROR_DATA_LENGTH) + "...";
+}
+
 # Builds the resource path of a v1 GA route posted through a raw HTTP client.
 #
 # + resourcePath - The route, e.g. `/chat/completions`

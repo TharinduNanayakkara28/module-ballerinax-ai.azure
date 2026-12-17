@@ -850,6 +850,9 @@ class AzureOpenAiChunkIterator {
     private boolean done = false;
     # `true` once the response id has been recorded on the span; it repeats on every chunk.
     private boolean responseIdRecorded = false;
+    # `true` once the response reached its end: a finish reason or the `[DONE]` sentinel was seen. A stream that
+    # ends without either was cut short.
+    private boolean completed = false;
 
     isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan span) {
         self.sseStream = sseStream;
@@ -863,11 +866,21 @@ class AzureOpenAiChunkIterator {
         while true {
             record {|http:SseEvent value;|}|error? event = self.sseStream.next();
             if event is () {
-                self.finish();
-                return ();
+                if self.completed {
+                    self.finish();
+                    return ();
+                }
+                // Returning the partial answer as a normal completion would hand the caller a truncated answer
+                // that looks complete.
+                ai:Error err = error ai:LlmInvalidResponseError("Model stream ended before the response was complete");
+                self.finish(err);
+                return err;
             }
             if event is error {
-                ai:Error err = error ai:Error("Error while reading the model stream", event);
+                // The reason is in the message, not a cause: a query expression over the stream surfaces an
+                // error's cause rather than the error itself.
+                ai:Error err = error ai:LlmConnectionError(
+                        string `Error while reading the model stream: ${event.message()}`);
                 self.finish(err);
                 return err;
             }
@@ -880,20 +893,24 @@ class AzureOpenAiChunkIterator {
                 continue;
             }
             if trimmedData == "[DONE]" {
+                self.completed = true;
                 self.finish();
                 return ();
             }
             json|error payload = trimmedData.fromJsonString();
             if payload is error {
+                // Report the offending payload itself: the parser's own message says nothing about what the
+                // server sent (a gateway may answer with plain text).
                 ai:Error err = error ai:LlmInvalidResponseError(
-                        "Invalid or malformed chunk received from the model stream", payload);
+                        string `Invalid or malformed chunk received from the model stream: the event data is not valid JSON: ${
+                        truncateForMessage(trimmedData)}`);
                 self.finish(err);
                 return err;
             }
             ChatCompletionChunk|error wireChunk = payload.cloneWithType();
             if wireChunk is error {
                 ai:Error err = error ai:LlmInvalidResponseError(
-                        "Unexpected chunk shape received from the model stream", wireChunk);
+                        string `Unexpected chunk shape received from the model stream: ${truncateForMessage(trimmedData)}`);
                 self.finish(err);
                 return err;
             }
@@ -925,6 +942,7 @@ class AzureOpenAiChunkIterator {
             if finishReason is ai:FinishReason {
                 self.span.addFinishReason(finishReason);
                 self.span.addOutputType(observe:TEXT);
+                self.completed = true;
             }
         }
     }

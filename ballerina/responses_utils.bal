@@ -660,6 +660,9 @@ class ResponsesChunkIterator {
     # `true` once the stream has terminated (via `[DONE]`, exhaustion, an error, or an explicit `close`), so a
     # later `next` returns `()` instead of resuming reads against a finished stream.
     private boolean done = false;
+    # `true` once a terminal event was delivered (`response.completed` / `response.incomplete`). A stream that
+    # ends without one was cut short.
+    private boolean completed = false;
     # Response id captured from `response.created`, stamped onto every chunk so `id` is stable across the
     # stream, as the `ai:ChatMessageChunk` contract describes. The Responses API carries it only on the
     # lifecycle events, not on the individual deltas.
@@ -679,11 +682,21 @@ class ResponsesChunkIterator {
         while true {
             record {|http:SseEvent value;|}|error? event = self.sseStream.next();
             if event is () {
-                self.finish();
-                return ();
+                if self.completed {
+                    self.finish();
+                    return ();
+                }
+                // A response that never reached `response.completed` / `response.incomplete` was cut short;
+                // returning it as a normal completion would hand the caller a truncated answer that looks complete.
+                ai:Error err = error ai:LlmInvalidResponseError("Model stream ended before the response was complete");
+                self.finish(err);
+                return err;
             }
             if event is error {
-                ai:Error err = error ai:Error("Error while reading the model stream", event);
+                // The reason is in the message, not a cause: a query expression over the stream surfaces an
+                // error's cause rather than the error itself.
+                ai:Error err = error ai:LlmConnectionError(
+                        string `Error while reading the model stream: ${event.message()}`);
                 self.finish(err);
                 return err;
             }
@@ -701,15 +714,19 @@ class ResponsesChunkIterator {
             }
             json|error payload = trimmedData.fromJsonString();
             if payload is error {
+                // Report the offending payload itself: the parser's own message says nothing about what the
+                // server sent (a gateway may answer with plain text).
                 ai:Error err = error ai:LlmInvalidResponseError(
-                        "Invalid or malformed event received from the Responses API stream", payload);
+                        string `Invalid or malformed event received from the Responses API stream: the event data is not valid JSON: ${
+                        truncateForMessage(trimmedData)}`);
                 self.finish(err);
                 return err;
             }
             ResponsesStreamEventType|error typed = payload.cloneWithType();
             if typed is error {
                 ai:Error err = error ai:LlmInvalidResponseError(
-                        "Event without a 'type' discriminator received from the Responses API stream", typed);
+                        string `Event without a 'type' discriminator received from the Responses API stream: ${
+                        truncateForMessage(trimmedData)}`);
                 self.finish(err);
                 return err;
             }
@@ -741,6 +758,7 @@ class ResponsesChunkIterator {
         if finishReason is ai:FinishReason {
             self.span.addFinishReason(finishReason);
             self.span.addOutputType(observe:TEXT);
+            self.completed = true;
         }
     }
 
