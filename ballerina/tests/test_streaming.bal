@@ -205,6 +205,51 @@ function drainTextAndError(stream<ai:ChatMessageChunk, ai:Error?> chunks) return
     }
 }
 
+// A throttled streaming request is a connection-level failure, like the same rejection on the non-streaming path,
+// so retry and fallback logic keyed on `ai:LlmConnectionError` sees it. The deployment name mentions `gpt-5`,
+// which must not make Azure's rate-limit rejection look like a refusal to stream over Chat Completions.
+@test:Config
+function testChatStreamThrottledRequestIsAConnectionErrorLegacy() returns error? {
+    check assertThrottledStreamIsAConnectionError(
+        check new (SERVICE_URL, API_KEY, THROTTLED_STREAM_DEPLOYMENT, API_VERSION));
+}
+
+@test:Config
+function testChatStreamThrottledRequestIsAConnectionErrorV1() returns error? {
+    check assertThrottledStreamIsAConnectionError(check new (SERVICE_URL_V1, API_KEY, THROTTLED_STREAM_DEPLOYMENT));
+}
+
+@test:Config
+function testResponsesStreamThrottledRequestIsAConnectionError() returns error? {
+    check assertThrottledStreamIsAConnectionError(
+        check new (SERVICE_URL_V1, API_KEY, THROTTLED_STREAM_DEPLOYMENT, apiType = RESPONSES));
+}
+
+function assertThrottledStreamIsAConnectionError(OpenAiModelProvider provider) returns error? {
+    stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result =
+        provider->chatAsStream({role: ai:USER, content: "Say hello."});
+    test:assertTrue(result is ai:LlmConnectionError, "A throttled request must be an 'ai:LlmConnectionError'");
+    string message = (<ai:Error>result).message();
+    test:assertTrue(message.includes("429") && message.includes("rate limit"),
+            string `Azure's own message was not surfaced: ${message}`);
+    test:assertFalse(message.includes("apiType = RESPONSES"),
+            string `a throttle must not be blamed on streaming support: ${message}`);
+}
+
+// The Responses hint belongs only to a 400 that names the `stream` parameter.
+@test:Config
+function testStreamingUnsupportedHintAppliesOnlyToTheKnownRejection() {
+    test:assertTrue(isStreamingUnsupportedRejection(400, "Streaming is not supported for this model."));
+    test:assertTrue(isStreamingUnsupportedRejection(400, "Unsupported value: 'stream' does not support true."));
+    // Other 400s, and other statuses, have nothing to do with it.
+    test:assertFalse(isStreamingUnsupportedRejection(400, "Unrecognized request argument supplied: stream_options"));
+    test:assertFalse(isStreamingUnsupportedRejection(400, "Invalid value for 'temperature'."));
+    test:assertFalse(isStreamingUnsupportedRejection(401, "Access denied due to invalid subscription key."));
+    test:assertFalse(isStreamingUnsupportedRejection(404, "The API deployment for this resource does not exist."));
+    test:assertFalse(isStreamingUnsupportedRejection(429, "Rate limit exceeded while streaming."));
+    test:assertFalse(isStreamingUnsupportedRejection(500, "Stream processing failed."));
+}
+
 // `response.completed` is the last event of a Responses stream. A server or proxy that keeps the connection open
 // after it must not leave the caller waiting for the client timeout: the stream ends at the terminal event.
 @test:Config

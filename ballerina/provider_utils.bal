@@ -490,7 +490,9 @@ isolated function postChatCompletionStream(http:Client streamClient, boolean use
     // stream; otherwise `getSseEventStream()` fails on Azure's JSON error body with an opaque parse error that
     // hides what Azure actually rejected.
     if response.statusCode != http:STATUS_OK {
-        return error ai:Error(buildStreamingRejectionMessage(deploymentId, response));
+        // The same classification as the non-streaming path, so retry or fallback logic keyed on
+        // `ai:LlmConnectionError` sees a throttle or a server error during streaming too.
+        return error ai:LlmConnectionError(buildStreamingRejectionMessage(deploymentId, response));
     }
     stream<http:SseEvent, error?>|error sseStream = response.getSseEventStream();
     if sseStream is error {
@@ -517,11 +519,25 @@ isolated function buildStreamingRejectionMessage(string deploymentId, http:Respo
     string azureMessage = extractAzureErrorMessage(response);
     string message = string `Azure OpenAI rejected the streaming request for deployment '${deploymentId}' ` +
         string `(HTTP ${response.statusCode}): ${azureMessage}`;
-    if azureMessage.toLowerAscii().includes("stream") || deploymentId.toLowerAscii().includes("gpt-5") {
+    if isStreamingUnsupportedRejection(response.statusCode, azureMessage) {
         message += ". This deployment may not support streaming via the Chat Completions API — set " +
             "apiType = RESPONSES to stream from it instead.";
     }
     return message;
+}
+
+# Tells whether a rejected streaming request is the known case of a deployment that refuses to stream over Chat
+# Completions. Only a 400 whose message names the `stream` parameter qualifies: an auth failure, a throttle, a
+# server error or a deployment that does not exist have nothing to do with it, and pointing the caller at
+# `apiType = RESPONSES` then sends them after the wrong cause. A rejected `stream_options` is a different 400
+# (the api-version is too old) and gets no hint either.
+#
+# + statusCode - The HTTP status of the rejection
+# + azureMessage - Azure's own message for the rejection
+# + return - `true` when the Responses API hint applies
+isolated function isStreamingUnsupportedRejection(int statusCode, string azureMessage) returns boolean {
+    string lower = azureMessage.toLowerAscii();
+    return statusCode == 400 && lower.includes("stream") && !lower.includes("stream_options");
 }
 
 # Extracts a human-readable error message from a non-2xx Azure OpenAI response: the standard

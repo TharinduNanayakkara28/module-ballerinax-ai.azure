@@ -429,7 +429,7 @@ isolated function postResponsesStream(http:Client streamClient, boolean useV1, s
     // reaching `getSseEventStream` and failing on a body that is not an event stream. Message extraction is
     // shared with the Chat Completions stream opener so both surfaces report a rejection identically.
     if response.statusCode != http:STATUS_OK {
-        return error ai:Error(string `Azure OpenAI rejected the streaming Responses request ` +
+        return error ai:LlmConnectionError(string `Azure OpenAI rejected the streaming Responses request ` +
                 string `(HTTP ${response.statusCode}): ${extractAzureErrorMessage(response)}`);
     }
     stream<http:SseEvent, error?>|error sseStream = response.getSseEventStream();

@@ -44,6 +44,9 @@ const MALFORMED_STREAM_DEPLOYMENT = "streaming-malformed";
 const TOOL_STREAM_DEPLOYMENT = "streaming-tools";
 const NO_DELTA_STREAM_DEPLOYMENT = "streaming-nodelta";
 const TRUNCATED_STREAM_DEPLOYMENT = "streaming-truncated";
+// A throttled deployment whose name mentions `gpt-5`: the name must not make the rejection look like a refusal to
+// stream over Chat Completions.
+const THROTTLED_STREAM_DEPLOYMENT = "gpt-5-throttled";
 const PLAIN_TEXT_STREAM_DEPLOYMENT = "streaming-plaintext";
 
 // The reasoning-effort values accepted by the Azure OpenAI specification.
@@ -71,6 +74,9 @@ service /llm/azureopenai on mockListener {
         if payloadMap["stream"] == true {
             if deploymentId == REASONING_DEPLOYMENT {
                 return buildStreamingRejectedResponse();
+            }
+            if deploymentId == THROTTLED_STREAM_DEPLOYMENT {
+                return buildThrottledResponse();
             }
             assertChatStreamRequest(payloadMap, false, api\-version);
             return selectChatStreamEvents(deploymentId).toStream();
@@ -201,6 +207,9 @@ function handleResponsesStream(map<json> payload) returns stream<http:SseEvent, 
     if model == RESPONSES_STREAM_ERROR_DEPLOYMENT {
         return getResponsesStreamErrorEvents().toStream();
     }
+    if model == THROTTLED_STREAM_DEPLOYMENT {
+        return buildThrottledResponse();
+    }
     if model == RESPONSES_STREAM_HOLD_OPEN_DEPLOYMENT {
         return new stream<http:SseEvent, error?>(new HoldOpenEventStream(getResponsesStreamEvents()));
     }
@@ -223,6 +232,19 @@ function buildStreamingRejectedResponse() returns http:Response {
         'error: {
             message: "Streaming is not supported for this model. Use the Responses API instead.",
             'type: "invalid_request_error"
+        }
+    });
+    return response;
+}
+
+// Azure throttling a request: a 429 with Azure's usual error body.
+function buildThrottledResponse() returns http:Response {
+    http:Response response = new;
+    response.statusCode = http:STATUS_TOO_MANY_REQUESTS;
+    response.setJsonPayload({
+        'error: {
+            code: "429",
+            message: "Requests to the ChatCompletions_Create Operation have exceeded call rate limit of your current OpenAI pricing tier."
         }
     });
     return response;
@@ -266,6 +288,9 @@ service /llm/azureopenai/openai/v1 on mockListener {
             json model = payloadMap["model"];
             if model == REASONING_DEPLOYMENT {
                 return buildStreamingRejectedResponse();
+            }
+            if model == THROTTLED_STREAM_DEPLOYMENT {
+                return buildThrottledResponse();
             }
             assertV1ApiVersion(api\-version);
             assertChatStreamRequest(payloadMap, true, ());
