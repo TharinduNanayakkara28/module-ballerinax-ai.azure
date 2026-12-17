@@ -16,6 +16,7 @@
 
 import ballerina/ai;
 import ballerina/ai.observe;
+import ballerina/data.jsondata;
 import ballerina/http;
 import ballerina/log;
 import ballerinax/azure.openai.responses;
@@ -276,40 +277,54 @@ isolated function convertResponsesOutputToAssistantMessage(responses:InlineRespo
 
 # Posts a prepared Responses request to the configured surface.
 #
-# - **v1 GA** (`useV1` is `true`): the generated `responses:Client` posts `{serviceUrl}/responses`. `api-version`
-#   is only sent when the caller opted into `preview`/`v1` (`v1ApiVersion`).
+# - **v1 GA** (`useV1` is `true`): `{serviceUrl}/responses` is posted by the generated `responses:Client` with an
+#   API key, or by the raw HTTP client with an `Authorization: Bearer` token when a credential is used.
+#   `api-version` is only sent when the caller opted into `preview`/`v1` (`v1ApiVersion`).
 # - **Legacy** (otherwise): the raw HTTP client posts `POST {legacyBase}/responses?api-version={apiVersion}` with
-#   the `api-key` header, where `legacyBase` is the resolved legacy base URL (see `resolveLegacyBase`).
+#   the `api-key` or `Authorization` header, where `legacyBase` is the resolved legacy base URL (see
+#   `resolveLegacyBase`).
 #
-# + responsesClient - The generated Responses connector for the v1 GA surface (`()` on the legacy path)
-# + legacyResponsesClient - The raw HTTP client for the legacy route (`()` on the v1 path)
+# + responsesClient - The generated Responses connector for the v1 GA surface with an API key (`()` otherwise)
+# + rawResponsesClient - The raw HTTP client for the legacy route, or for the v1 route with a credential (`()`
+#                        otherwise)
 # + useV1 - `true` to target the v1 GA surface; `false` for the legacy route
-# + apiKey - The Azure OpenAI API key (sent as `api-key` on the legacy route)
+# + auth - The Azure OpenAI API key, or the Entra ID bearer authentication
 # + apiVersion - The date-based `api-version` query value used on the legacy route
 # + v1ApiVersion - The `preview`/`v1` api-version forwarded on the v1 route, if any
 # + request - The prepared Responses request
 # + return - The Responses API response, or an `error` on failure
-isolated function postResponsesRequest(responses:Client? responsesClient, http:Client? legacyResponsesClient,
-        boolean useV1, string apiKey, string? apiVersion, string? v1ApiVersion,
+isolated function postResponsesRequest(responses:Client? responsesClient, http:Client? rawResponsesClient,
+        boolean useV1, string|BearerAuth auth, string? apiVersion, string? v1ApiVersion,
         responses:OpenAICreateResponse request) returns responses:InlineResponse200|error {
     if useV1 {
-        responses:Client? llmClient = responsesClient;
+        if auth is string {
+            responses:Client? llmClient = responsesClient;
+            if llmClient is () {
+                return error("Responses (v1) client is not initialized");
+            }
+            if v1ApiVersion is string {
+                return llmClient->/responses.post(request,
+                        api\-version = <responses:AzureAIFoundryModelsApiVersion>v1ApiVersion);
+            }
+            return llmClient->/responses.post(request);
+        }
+        http:Client? llmClient = rawResponsesClient;
         if llmClient is () {
             return error("Responses (v1) client is not initialized");
         }
-        if v1ApiVersion is string {
-            return llmClient->/responses.post(request,
-                    api\-version = <responses:AzureAIFoundryModelsApiVersion>v1ApiVersion);
-        }
-        return llmClient->/responses.post(request);
+        // The same serialization as the generated connector.
+        json body = jsondata:toJson(request);
+        responses:InlineResponse200 response = check llmClient->post(v1Path("/responses", v1ApiVersion), body,
+                check authHeaders(auth));
+        return response;
     }
 
-    http:Client? llmClient = legacyResponsesClient;
+    http:Client? llmClient = rawResponsesClient;
     if llmClient is () {
         return error("Responses (legacy) client is not initialized");
     }
     responses:InlineResponse200 response = check llmClient->post(
-            string `/responses?api-version=${apiVersion ?: ""}`, request.toJson(), {"api-key": apiKey});
+            string `/responses?api-version=${apiVersion ?: ""}`, request.toJson(), check authHeaders(auth));
     return response;
 }
 
@@ -377,44 +392,32 @@ isolated function toResponsesConnectionConfig(string apiKey, ConnectionConfig cc
 # The generated `responses:Client` (used for the non-streaming path) binds its response to a single value and
 # cannot consume Server-Sent Events, so both surfaces stream through a raw HTTP client:
 #
-# - **v1 GA** (`useV1` is `true`): `v1ResponsesStreamClient` posts `{serviceUrl}/responses`. `api-version` is only
+# - **v1 GA** (`useV1` is `true`): `streamClient` posts `{serviceUrl}/responses`. `api-version` is only
 #   sent when the caller opted into `preview`/`v1` (`v1ApiVersion`).
-# - **Legacy** (otherwise): `legacyResponsesClient` (already a raw client) posts
+# - **Legacy** (otherwise): `streamClient`, on the legacy base, posts
 #   `{legacyBase}/responses?api-version={apiVersion}`.
 #
 # Both routes send the `api-key` header and set `stream: true` on the request before serializing it.
 #
-# + v1ResponsesStreamClient - The raw HTTP client for the v1 GA surface (`()` on the legacy path)
-# + legacyResponsesClient - The raw HTTP client for the legacy route (`()` on the v1 path)
+# + streamClient - The raw HTTP client for streaming, on the base of the selected surface
 # + useV1 - `true` to target the v1 GA surface; `false` for the legacy route
-# + apiKey - The Azure OpenAI API key (sent as the `api-key` header on both routes)
+# + auth - The API key, or the Entra ID bearer authentication, sent as the request's authentication headers
 # + apiVersion - The date-based `api-version` used on the legacy route
 # + v1ApiVersion - The `preview`/`v1` api-version to forward on the v1 route, if any
 # + request - The prepared Responses request
 # + return - The opened Server-Sent Event stream, or an `ai:Error` on failure
-isolated function postResponsesStream(http:Client? v1ResponsesStreamClient, http:Client? legacyResponsesClient,
-        boolean useV1, string apiKey, string? apiVersion, string? v1ApiVersion,
-        responses:OpenAICreateResponse request) returns stream<http:SseEvent, error?>|ai:Error {
+isolated function postResponsesStream(http:Client streamClient, boolean useV1, string|BearerAuth auth,
+        string? apiVersion, string? v1ApiVersion, responses:OpenAICreateResponse request)
+        returns stream<http:SseEvent, error?>|ai:Error {
     request.'stream = true;
 
+    map<string> headers = check authHeaders(auth);
     http:Response|error response;
     if useV1 {
-        http:Client? streamClient = v1ResponsesStreamClient;
-        if streamClient is () {
-            return error ai:Error("Responses (v1) streaming client is not initialized");
-        }
-        string path = "/responses";
-        if v1ApiVersion is string {
-            path += "?api-version=" + v1ApiVersion;
-        }
-        response = streamClient->post(path, request.toJson(), {"api-key": apiKey});
+        response = streamClient->post(v1Path("/responses", v1ApiVersion), request.toJson(), headers);
     } else {
-        http:Client? streamClient = legacyResponsesClient;
-        if streamClient is () {
-            return error ai:Error("Responses (legacy) streaming client is not initialized");
-        }
         response = streamClient->post(string `/responses?api-version=${apiVersion ?: ""}`, request.toJson(),
-                {"api-key": apiKey});
+                headers);
     }
     if response is error {
         return error ai:LlmConnectionError("Error while connecting to the model for streaming", response);
@@ -930,10 +933,11 @@ class ResponsesChunkIterator {
 
 # Generates a structured value from the LLM via the Responses API (the `generate` method's responses path).
 #
-# + responsesClient - The generated Responses connector for the v1 GA surface (`()` on the legacy path)
-# + legacyResponsesClient - The raw HTTP client for the legacy route (`()` on the v1 path)
+# + responsesClient - The generated Responses connector for the v1 GA surface with an API key (`()` otherwise)
+# + rawResponsesClient - The raw HTTP client for the legacy route, or for the v1 route with a credential (`()`
+#                        otherwise)
 # + useV1 - `true` to target the v1 GA surface; `false` for the legacy route
-# + apiKey - The Azure OpenAI API key
+# + auth - The Azure OpenAI API key, or the Entra ID bearer authentication
 # + apiVersion - The date-based `api-version` used on the legacy route
 # + v1ApiVersion - The `preview`/`v1` api-version forwarded on the v1 route, if any
 # + deploymentId - The Azure deployment ID (used as the model name)
@@ -944,7 +948,8 @@ class ResponsesChunkIterator {
 # + expectedResponseTypedesc - The expected response type descriptor
 # + return - The parsed response, or an error
 isolated function generateLlmResponseViaResponses(responses:Client? responsesClient,
-        http:Client? legacyResponsesClient, boolean useV1, string apiKey, string? apiVersion, string? v1ApiVersion,
+        http:Client? rawResponsesClient, boolean useV1, string|BearerAuth auth, string? apiVersion,
+        string? v1ApiVersion,
         string deploymentId, decimal? temperature, int maxTokens, ReasoningEffort? reasoning,
         ai:Prompt prompt, typedesc<json> expectedResponseTypedesc) returns anydata|ai:Error {
     observe:GenerateContentSpan span = observe:createGenerateContentSpan(deploymentId);
@@ -994,8 +999,8 @@ isolated function generateLlmResponseViaResponses(responses:Client? responsesCli
     }
     span.addInputMessages([inputMessage].toJson());
 
-    responses:InlineResponse200|error response = postResponsesRequest(responsesClient, legacyResponsesClient,
-            useV1, apiKey, apiVersion, v1ApiVersion, request);
+    responses:InlineResponse200|error response = postResponsesRequest(responsesClient, rawResponsesClient,
+            useV1, auth, apiVersion, v1ApiVersion, request);
     if response is error {
         ai:Error err = error("LLM call failed: " + response.message(), detail = response.detail(), cause = response.cause());
         span.close(err);
