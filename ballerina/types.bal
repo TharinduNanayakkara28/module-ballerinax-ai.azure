@@ -160,7 +160,7 @@ type ChatCompletionChunkChoice record {
     # Index of the choice in the list of choices
     int index;
     # The incremental message content for this chunk
-    ChatCompletionChunkDelta delta;
+    ChatCompletionChunkDelta delta?;
     # Reason the model stopped generating tokens; `()` until the final chunk
     string? finish_reason?;
 };
@@ -220,7 +220,8 @@ isolated function toAiChunk(ChatCompletionChunk w) returns ai:ChatMessageChunk? 
         return ();
     }
     ChatCompletionChunkChoice choice = w.choices[0];
-    ChatCompletionChunkDelta delta = choice.delta;
+    // Azure's content-filter annotation chunks can carry a choice with no `delta` at all.
+    ChatCompletionChunkDelta delta = choice?.delta ?: {};
 
     string? content = delta?.content;
     if content is string && content.length() == 0 {

@@ -42,6 +42,7 @@ const int CUSTOM_MAX_TOKENS = 1234;
 // Deployment ids that select a Chat Completions streaming scenario in the mock (see `selectChatStreamEvents`).
 const MALFORMED_STREAM_DEPLOYMENT = "streaming-malformed";
 const TOOL_STREAM_DEPLOYMENT = "streaming-tools";
+const NO_DELTA_STREAM_DEPLOYMENT = "streaming-nodelta";
 
 // The reasoning-effort values accepted by the Azure OpenAI specification.
 final readonly & string[] VALID_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"];
@@ -160,6 +161,9 @@ function selectChatStreamEvents(string deploymentId) returns http:SseEvent[] {
     }
     if deploymentId == TOOL_STREAM_DEPLOYMENT {
         return getStreamingToolCallEvents();
+    }
+    if deploymentId == NO_DELTA_STREAM_DEPLOYMENT {
+        return getNoDeltaStreamingChunkEvents();
     }
     return getStreamingChunkEvents();
 }

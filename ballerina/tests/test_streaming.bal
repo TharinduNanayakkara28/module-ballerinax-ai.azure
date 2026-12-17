@@ -189,6 +189,25 @@ function assertChatStreamRejectedForGpt5Series(OpenAiModelProvider provider) ret
             string `expected a hint pointing at the Responses API: ${message}`);
 }
 
+// A choice with no `delta` (Azure's content-filter annotation chunks) is well-formed and must not end the stream.
+@test:Config
+function testChatStreamToleratesAChoiceWithNoDeltaLegacy() returns error? {
+    check assertNoDeltaChoiceIsTolerated(check new (SERVICE_URL, API_KEY, NO_DELTA_STREAM_DEPLOYMENT, API_VERSION));
+}
+
+@test:Config
+function testChatStreamToleratesAChoiceWithNoDeltaV1() returns error? {
+    check assertNoDeltaChoiceIsTolerated(check new (SERVICE_URL_V1, API_KEY, NO_DELTA_STREAM_DEPLOYMENT));
+}
+
+function assertNoDeltaChoiceIsTolerated(OpenAiModelProvider provider) returns error? {
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
+        check provider->chatAsStream({role: ai:USER, content: "Say hello."});
+    ai:ChatMessageChunk[] chunks = check collectChunks(chunkStream);
+    test:assertEquals(joinContent(chunks), "Hello world");
+    test:assertEquals(finalFinishReason(chunks), ai:STOP);
+}
+
 // A connection failure (the client cannot even reach the endpoint) must surface as `ai:LlmConnectionError`.
 @test:Config
 function testChatStreamConnectionFailure() returns error? {

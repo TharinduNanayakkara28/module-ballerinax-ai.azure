@@ -313,6 +313,22 @@ isolated function getMalformedStreamingChunkEvents() returns http:SseEvent[] => 
     {data: "[DONE]"}
 ];
 
+// A sequence with an Azure content-filter annotation: a choice that carries `content_filter_results` and no
+// `delta` at all. It is not an error and carries nothing for the caller, so the text on either side must still
+// arrive and the stream must still finish.
+isolated function getNoDeltaStreamingChunkEvents() returns http:SseEvent[] => [
+    {data: {id: "chunk-1", 'object: "chat.completion.chunk", model: "gpt-4o",
+            choices: [{index: 0, delta: {role: "assistant", content: "Hello"}}]}.toJsonString()},
+    {data: {id: "chunk-1", 'object: "chat.completion.chunk", model: "gpt-4o",
+            choices: [{index: 0, finish_reason: (), content_filter_results: {hate: {filtered: false, severity: "safe"}}}]}
+            .toJsonString()},
+    {data: {id: "chunk-1", 'object: "chat.completion.chunk", model: "gpt-4o",
+            choices: [{index: 0, delta: {content: " world"}, finish_reason: ()}]}.toJsonString()},
+    {data: {id: "chunk-1", 'object: "chat.completion.chunk", model: "gpt-4o",
+            choices: [{index: 0, delta: {}, finish_reason: "stop"}]}.toJsonString()},
+    {data: "[DONE]"}
+];
+
 // A `chat.completion.chunk` tool-call sequence in Azure's real streamed shape: the first fragment carries the
 // call id, type and function name, and the fragments that follow carry only argument text - with `id`/`type`
 // sent as explicit JSON `null` rather than omitted, which is the shape the module's nilable wire mirrors exist
