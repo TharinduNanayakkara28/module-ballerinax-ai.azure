@@ -360,6 +360,10 @@ isolated function getResponsesStreamTruncatedEvents() returns http:SseEvent[] =>
     {'type: "response.output_text.delta", item_id: "msg_1", delta: "Partial"}
 ]);
 
+// A text delta, then `[DONE]` with no `response.completed` / `response.incomplete` before it.
+isolated function getResponsesStreamEarlyDoneEvents() returns http:SseEvent[] =>
+    [...getResponsesStreamTruncatedEvents(), {data: "[DONE]"}];
+
 isolated function getResponsesStreamPlainTextEvents() returns http:SseEvent[] =>
     [...toSseEvents([
         {'type: "response.output_item.added", output_index: 0, item: {'type: "message", id: "msg_1"}},
@@ -465,6 +469,10 @@ const RESPONSES_STREAM_SUMMARY_REJECTED_DEPLOYMENT = "responses-streaming-summar
 const RESPONSES_STREAM_BAD_REQUEST_DEPLOYMENT = "responses-streaming-bad-request";
 const RESPONSES_STREAM_TRUNCATED_DEPLOYMENT = "responses-streaming-truncated";
 const RESPONSES_STREAM_PLAIN_TEXT_DEPLOYMENT = "responses-streaming-plaintext";
+const RESPONSES_STREAM_EARLY_DONE_DEPLOYMENT = "responses-streaming-early-done";
+const RESPONSES_STREAM_REFUSAL_DEPLOYMENT = "responses-streaming-refusal";
+const RESPONSES_STREAM_NO_ITEM_ID_DEPLOYMENT = "responses-streaming-no-item-id";
+const RESPONSES_STREAM_INCOMPLETE_UNKNOWN_DEPLOYMENT = "responses-streaming-incomplete-unknown";
 
 const RESPONSES_STREAM_ID = "resp_stream_1";
 const RESPONSES_STREAM_FAILURE_MESSAGE = "The request was blocked by the content filter.";
@@ -830,4 +838,36 @@ isolated function getExpectedContentParts(string message) returns (map<anydata>)
             "text": "INVALID"
         }
     ];
+}
+
+// A Chat Completions stream of the given deltas, then a chunk with `finishReason` (none when `()`) and `[DONE]`.
+isolated function chatStreamEvents(map<json>[] deltas, string? finishReason) returns http:SseEvent[] {
+    http:SseEvent[] events = from map<json> delta in deltas
+        select {data: {id: "chunk-1", model: "gpt-4o", choices: [{index: 0, delta}]}.toJsonString()};
+    if finishReason is string {
+        events.push({data: {id: "chunk-1", model: "gpt-4o", choices: [{index: 0, delta: {}, finish_reason: finishReason}]}.toJsonString()});
+        events.push({data: "[DONE]"});
+    }
+    return events;
+}
+
+// Serves its events, then fails the way a reset connection does; records whether it was closed.
+class FailingAfterEventsStream {
+    private final http:SseEvent[] events;
+    boolean closed = false;
+
+    function init(http:SseEvent[] events) {
+        self.events = events;
+    }
+
+    public isolated function next() returns record {|http:SseEvent value;|}|error? {
+        if self.events.length() == 0 {
+            return error("connection reset by peer");
+        }
+        return {value: self.events.shift()};
+    }
+
+    public isolated function close() returns error? {
+        self.closed = true;
+    }
 }

@@ -48,6 +48,11 @@ const TRUNCATED_STREAM_DEPLOYMENT = "streaming-truncated";
 // stream over Chat Completions.
 const THROTTLED_STREAM_DEPLOYMENT = "gpt-5-throttled";
 const PLAIN_TEXT_STREAM_DEPLOYMENT = "streaming-plaintext";
+const LENGTH_STREAM_DEPLOYMENT = "streaming-length";
+const NEW_REASON_STREAM_DEPLOYMENT = "streaming-new-reason";
+const REFUSAL_STREAM_DEPLOYMENT = "streaming-refusal";
+const ERROR_FRAME_STREAM_DEPLOYMENT = "streaming-error-frame";
+const PARALLEL_STREAM_DEPLOYMENT = "streaming-parallel";
 
 // The reasoning-effort values accepted by the Azure OpenAI specification.
 final readonly & string[] VALID_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"];
@@ -179,6 +184,26 @@ function selectChatStreamEvents(string deploymentId) returns http:SseEvent[] {
     if deploymentId == PLAIN_TEXT_STREAM_DEPLOYMENT {
         return getPlainTextStreamingChunkEvents();
     }
+    if deploymentId == LENGTH_STREAM_DEPLOYMENT {
+        return chatStreamEvents([{content: "Partial"}], "length");
+    }
+    if deploymentId == NEW_REASON_STREAM_DEPLOYMENT {
+        return chatStreamEvents([{content: "Hi"}], "a_new_reason");
+    }
+    if deploymentId == REFUSAL_STREAM_DEPLOYMENT {
+        return chatStreamEvents([{refusal: "I can't help "}, {refusal: "with that."}], "stop");
+    }
+    if deploymentId == ERROR_FRAME_STREAM_DEPLOYMENT {
+        return [...chatStreamEvents([{content: "Partial"}], ()), {data: "{\"error\":{\"message\":\"Rate limit reached\"}}"}];
+    }
+    if deploymentId == PARALLEL_STREAM_DEPLOYMENT {
+        return chatStreamEvents([
+            {tool_calls: [{index: 0, id: PARIS_CALL_ID, 'type: "function", 'function: {name: PARALLEL_TOOL_NAME, arguments: ""}}]},
+            {tool_calls: [{index: 1, id: TOKYO_CALL_ID, 'type: "function", 'function: {name: PARALLEL_TOOL_NAME, arguments: ""}}]},
+            {tool_calls: [{index: 0, 'function: {arguments: "{\"city\":\"Paris\"}"}}]},
+            {tool_calls: [{index: 1, 'function: {arguments: "{\"city\":\"Tokyo\"}"}}]}
+        ], "tool_calls");
+    }
     return getStreamingChunkEvents();
 }
 
@@ -224,6 +249,28 @@ function handleResponsesStream(map<json> payload) returns stream<http:SseEvent, 
     }
     if model == RESPONSES_STREAM_PLAIN_TEXT_DEPLOYMENT {
         return getResponsesStreamPlainTextEvents().toStream();
+    }
+    if model == RESPONSES_STREAM_EARLY_DONE_DEPLOYMENT {
+        return getResponsesStreamEarlyDoneEvents().toStream();
+    }
+    if model == RESPONSES_STREAM_REFUSAL_DEPLOYMENT {
+        return toSseEvents([
+            {'type: "response.refusal.delta", output_index: 0, delta: "I can't help with that."},
+            {'type: "response.completed", response: {id: "resp_1", status: "completed"}}
+        ]).toStream();
+    }
+    if model == RESPONSES_STREAM_NO_ITEM_ID_DEPLOYMENT {
+        return toSseEvents([
+            {'type: "response.output_item.added", output_index: 1, item: {'type: "function_call", call_id: "call_x", name: PARALLEL_TOOL_NAME}},
+            {'type: "response.function_call_arguments.delta", output_index: 1, delta: "{}"},
+            {'type: "response.completed", response: {id: "resp_1", status: "completed", output: []}}
+        ]).toStream();
+    }
+    if model == RESPONSES_STREAM_INCOMPLETE_UNKNOWN_DEPLOYMENT {
+        return toSseEvents([
+            {'type: "response.output_text.delta", item_id: "msg_1", delta: "Partial"},
+            {'type: "response.incomplete", response: {id: "resp_1", status: "incomplete", incomplete_details: {reason: "a_new_reason"}}}
+        ]).toStream();
     }
     return getResponsesStreamEvents().toStream();
 }

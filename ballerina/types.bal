@@ -274,7 +274,7 @@ isolated function toAiChunk(ChatCompletionChunk w) returns ai:ChatMessageChunk? 
 # Safe string→enum lookup for the streamed finish reason.
 #
 # + finishReason - The wire finish-reason string, if present
-# + return - The normalized finish reason, or `()` for an absent/unrecognized value
+# + return - The normalized finish reason: `OTHER` for a value this module doesn't know, `()` when absent
 isolated function mapFinishReason(string? finishReason) returns ai:FinishReason? {
     match finishReason {
         "stop" => {
@@ -289,8 +289,10 @@ isolated function mapFinishReason(string? finishReason) returns ai:FinishReason?
         "content_filter" => {
             return ai:CONTENT_FILTER;
         }
-        _ => {
+        () => {
             return ();
         }
     }
+    // Any other reason still ends the stream with a finish chunk; the provider's own value is on the span.
+    return ai:OTHER;
 }

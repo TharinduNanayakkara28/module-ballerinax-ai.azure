@@ -5,6 +5,19 @@ This file documents all significant changes made to the Ballerina Azure AI packa
 ## [Unreleased]
 
 ### Added
+- Stream responses from `azure:OpenAiModelProvider` with `chatAsStream` and `generateAsStream`, on the Chat
+  Completions and the Responses API, on the legacy and the v1 GA surface
+  - `chatAsStream` streams `ai:ChatMessageChunk` values: text, reasoning and tool-call fragments, and the finish
+    reason on the last chunk. A finish reason this module doesn't know is reported as `ai:OTHER`
+  - `generateAsStream` streams the answer text. An answer cut off at the token limit or by the content filter ends
+    the stream with an `ai:LlmInvalidGenerationError`, and a refusal with an `ai:LlmInvalidResponseError`
+  - A rejected streaming request returns an `ai:LlmConnectionError` with Azure's message, whose cause is the HTTP
+    error carrying the status code and the retry headers. A Chat Completions deployment that refuses to stream
+    gets a hint to use `apiType = RESPONSES`
+  - With an API key, streaming requires an `https://` service URL; `http://` is accepted only for a loopback host
+  - Each stream is traced with a chat span (`chatAsStream`) or a generate-content span (`generateAsStream`) that
+    records the response id, the finish reason as Azure reported it, the token usage and, with tracing enabled,
+    the streamed answer
 - Run an agent as a Microsoft Foundry hosted agent over the Foundry Invocations protocol (HTTP)
   - `azure:FoundryListener` serves `POST /invocations`, the optional `GET /invocations/{invocationId}` and
     `POST /invocations/{invocationId}/cancel` routes and the `GET /readiness` probe, on the `PORT` environment

@@ -492,7 +492,9 @@ isolated function postChatCompletionStream(http:Client streamClient, boolean use
     if response.statusCode != http:STATUS_OK {
         // The same classification as the non-streaming path, so retry or fallback logic keyed on
         // `ai:LlmConnectionError` sees a throttle or a server error during streaming too.
-        return error ai:LlmConnectionError(buildStreamingRejectionMessage(deploymentId, response));
+        StreamingRejection rejection = readStreamingRejection(response);
+        string message = buildStreamingRejectionMessage(deploymentId, rejection);
+        return error ai:LlmConnectionError(message, toHttpStatusError(rejection, message));
     }
     stream<http:SseEvent, error?>|error sseStream = response.getSseEventStream();
     if sseStream is error {
@@ -501,25 +503,108 @@ isolated function postChatCompletionStream(http:Client streamClient, boolean use
     return sseStream;
 }
 
+# What Azure said when it rejected a streaming request.
+type StreamingRejection record {|
+    # The HTTP status
+    int statusCode;
+    # Azure's own message: `error.message` of the JSON body, else the raw body, else the status
+    string message;
+    # The request parameter Azure names as the cause (`error.param`), if any
+    string? param = ();
+    # The response headers useful for retrying or reporting the failure (`Retry-After`, rate limits, request ids)
+    map<string[]> headers = {};
+    # Azure's error fields (`code`, `message`, `param`, `type`) when the body is Azure's JSON error, otherwise the
+    # text, capped. A gateway's large body is not carried whole into the error.
+    anydata body = ();
+|};
+
+# Reads a non-2xx Azure OpenAI response: its status and headers, and from its body Azure's message and the
+# parameter it names, from the standard `{"error": {"message": ..., "param": ...}}` shape.
+#
+# The body is read exactly once, as text, and parsed from that string. Reading it as JSON first and falling back
+# to `getTextPayload` does not work: the first accessor consumes the entity's data source, so once a non-JSON
+# body has failed to parse the text fallback errors too and Azure's actual message is lost.
+#
+# + response - The non-2xx HTTP response
+# + return - The rejection
+isolated function readStreamingRejection(http:Response response) returns StreamingRejection {
+    map<string[]> headers = {};
+    foreach string name in response.getHeaderNames() {
+        if !isReportedHeader(name) {
+            continue;
+        }
+        string[]|http:HeaderNotFoundError values = response.getHeaders(name);
+        if values is string[] {
+            headers[name] = values;
+        }
+    }
+    StreamingRejection rejection = {statusCode: response.statusCode, message: string `HTTP ${response.statusCode}`, headers};
+    string|error text = response.getTextPayload();
+    if text is error || text.trim().length() == 0 {
+        return rejection;
+    }
+    string body = text.trim();
+    json|error payload = body.fromJsonString();
+    if payload is error {
+        rejection.message = body;
+        rejection.body = truncateForMessage(body);
+        return rejection;
+    }
+    json|error message = payload.'error.message;
+    rejection.message = message is string ? message : body;
+    json|error param = payload.'error.param;
+    rejection.param = param is string ? param : ();
+    json|error code = payload.'error.code;
+    json|error errorType = payload.'error.'type;
+    rejection.body = message is string
+        ? {'error: {message: truncateForMessage(message), param: rejection.param,
+                code: code is string ? code : (), 'type: errorType is string ? errorType : ()}}
+        : truncateForMessage(body);
+    return rejection;
+}
+
+# Whether a response header is kept on a rejection: the ones retry logic and support use, and not, for example,
+# `set-cookie`.
+#
+# + name - The header name
+# + return - `true` to keep it
+isolated function isReportedHeader(string name) returns boolean {
+    string lower = name.toLowerAscii();
+    return lower == "retry-after" || lower == "retry-after-ms" || lower.startsWith("x-ratelimit-")
+        || lower == "x-request-id" || lower == "apim-request-id" || lower == "x-ms-request-id";
+}
+
+# Builds the HTTP error a rejected streaming request stands for, as the HTTP client reports one for a non-streaming
+# request: `http:ClientRequestError` for a 4xx and `http:RemoteServerError` otherwise. It is the cause of the
+# `ai:Error` returned, so retry logic can read the status and headers (for example `Retry-After`) the same way on
+# both paths.
+#
+# + rejection - The rejection
+# + message - The error message
+# + return - The HTTP error
+isolated function toHttpStatusError(StreamingRejection rejection, string message)
+        returns http:ClientRequestError|http:RemoteServerError {
+    if rejection.statusCode >= 400 && rejection.statusCode < 500 {
+        return error http:ClientRequestError(message, statusCode = rejection.statusCode,
+                headers = rejection.headers, body = rejection.body);
+    }
+    return error http:RemoteServerError(message, statusCode = rejection.statusCode,
+            headers = rejection.headers, body = rejection.body);
+}
+
 # Builds a clear error message for a streaming Chat Completions request that Azure rejected (non-2xx response).
 #
-# Surfaces Azure's own error message rather than guessing the cause up front, and appends a hint pointing at the
-# Responses API when the rejection looks like the known case where a deployment refuses to stream over Chat
-# Completions while the Responses API surface streams it successfully (GPT-5-series reasoning deployments).
-#
-# The hint triggers on Azure's own message mentioning streaming, rather than on the deployment id alone:
-# deployment names are caller-chosen, so `gpt-5` is present in neither every affected deployment (`prod-reasoning`)
-# nor only affected ones. The deployment-id check is kept as a secondary trigger for the case where Azure returns
-# a rejection whose text does not name the streaming parameter.
+# Surfaces Azure's own message (capped, as a gateway can answer with a whole HTML page), and appends a hint
+# pointing at the Responses API when Azure rejected streaming itself: the known case of a deployment that refuses
+# to stream over Chat Completions while the Responses API surface streams it (GPT-5-series reasoning deployments).
 #
 # + deploymentId - The Azure deployment id that was streamed against
-# + response - The non-2xx HTTP response returned by the streaming request
+# + rejection - What Azure said
 # + return - The composed error message
-isolated function buildStreamingRejectionMessage(string deploymentId, http:Response response) returns string {
-    string azureMessage = extractAzureErrorMessage(response);
+isolated function buildStreamingRejectionMessage(string deploymentId, StreamingRejection rejection) returns string {
     string message = string `Azure OpenAI rejected the streaming request for deployment '${deploymentId}' ` +
-        string `(HTTP ${response.statusCode}): ${azureMessage}`;
-    if isStreamingUnsupportedRejection(response.statusCode, azureMessage) {
+        string `(HTTP ${rejection.statusCode}): ${truncateForMessage(rejection.message)}`;
+    if isStreamingUnsupportedRejection(rejection.statusCode, rejection.message, rejection.param) {
         message += ". This deployment may not support streaming via the Chat Completions API — set " +
             "apiType = RESPONSES to stream from it instead.";
     }
@@ -527,57 +612,53 @@ isolated function buildStreamingRejectionMessage(string deploymentId, http:Respo
 }
 
 # Tells whether a rejected streaming request is the known case of a deployment that refuses to stream over Chat
-# Completions. Only a 400 whose message names the `stream` parameter qualifies: an auth failure, a throttle, a
-# server error or a deployment that does not exist have nothing to do with it, and pointing the caller at
-# `apiType = RESPONSES` then sends them after the wrong cause. A rejected `stream_options` is a different 400
-# (the api-version is too old) and gets no hint either.
+# Completions. Only a 400 about the `stream` parameter itself qualifies. When Azure names the rejected parameter,
+# that decides it. Otherwise the message must say that streaming is unsupported, or quote `'stream'`: a message
+# that merely mentions streaming (`Invalid temperature for this streaming request`) is about something else, and
+# pointing the caller at `apiType = RESPONSES` then sends them after the wrong cause. A rejected `stream_options`
+# is a different 400 (the api-version is too old) and gets no hint either.
 #
 # + statusCode - The HTTP status of the rejection
 # + azureMessage - Azure's own message for the rejection
+# + param - The parameter Azure names as the cause, if any
 # + return - `true` when the Responses API hint applies
-isolated function isStreamingUnsupportedRejection(int statusCode, string azureMessage) returns boolean {
+isolated function isStreamingUnsupportedRejection(int statusCode, string azureMessage, string? param = ())
+        returns boolean {
+    if statusCode != 400 {
+        return false;
+    }
+    if param is string {
+        return param == "stream";
+    }
     string lower = azureMessage.toLowerAscii();
-    return statusCode == 400 && lower.includes("stream") && !lower.includes("stream_options");
-}
-
-# Extracts a human-readable error message from a non-2xx Azure OpenAI response: the standard
-# `{"error": {"message": ...}}` shape first, then the raw text body, then the bare status code.
-#
-# The body is read exactly once, as text, and parsed from that string. Reading it as JSON first and falling back
-# to `getTextPayload` does not work: the first accessor consumes the entity's data source, so once a non-JSON
-# body has failed to parse the text fallback errors too and Azure's actual message is lost.
-#
-# + response - The non-2xx HTTP response to extract the message from
-# + return - The best-effort error message
-isolated function extractAzureErrorMessage(http:Response response) returns string {
-    string|error text = response.getTextPayload();
-    if text is error {
-        return string `HTTP ${response.statusCode}`;
+    if lower.includes("stream_options") {
+        return false;
     }
-    string body = text.trim();
-    if body.length() == 0 {
-        return string `HTTP ${response.statusCode}`;
-    }
-    json|error payload = body.fromJsonString();
-    if payload is json {
-        json|error message = payload.'error.message;
-        if message is string {
-            return message;
-        }
-    }
-    return body;
+    return lower.includes("'stream'") || (lower.includes("stream")
+        && (lower.includes("not supported") || lower.includes("unsupported") || lower.includes("does not support")));
 }
 
 const MAX_ERROR_DATA_LENGTH = 200;
 
 # Tells whether Azure rejected a streaming Responses request because it asked for a reasoning summary, which not
-# every deployment or subscription can have.
+# every deployment or subscription can have. It is decided on the actual status and Azure's error fields, kept in
+# the error's cause, not on the formatted message: a 500 can quote an upstream 400, and a 400 about another field
+# can mention summaries. When Azure names the rejected parameter, it must be the summary.
 #
 # + err - The error from opening the stream
-# + return - `true` for a 400 whose message is about reasoning summaries
+# + return - `true` for a 400 that rejects the requested reasoning summary
 isolated function isReasoningSummaryRejection(ai:Error err) returns boolean {
-    string message = err.message().toLowerAscii();
-    return message.includes("http 400") && message.includes("summar");
+    error? cause = err.cause();
+    if cause !is http:ClientRequestError || cause.detail().statusCode != 400 {
+        return false;
+    }
+    json body = cause.detail().body.toJson();
+    json|error param = body.'error.param;
+    if param is string {
+        return param.toLowerAscii().includes("summary");
+    }
+    json|error message = body.'error.message;
+    return message is string && message.toLowerAscii().includes("summar");
 }
 
 # Shortens event data for use inside an error message.

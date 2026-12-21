@@ -209,6 +209,31 @@ ai:ChatAssistantMessage response = check azureOpenAiModel->chat(chatMessages, to
 chatMessages.push(response);
 ```
 
+### Step 4: Stream the response
+
+To show the answer as it is produced, use `generateAsStream` for the generated text, or `chatAsStream` for the
+chunks, which carry text, reasoning and tool-call fragments and, on the last one, the finish reason. Both work with
+either `apiType`, on the legacy and the v1 GA surface:
+
+```ballerina
+import ballerina/io;
+
+public function main() returns error? {
+    stream<string, ai:Error?> fragments = check azureOpenAiModel->generateAsStream(`Tell me about Ballerina`);
+    check from string fragment in fragments
+        do {
+            io:print(fragment);
+        };
+}
+```
+
+- A stream holds its connection and its observability span open until it is read to the end or closed. Call
+  `close()` on it when you stop reading early.
+- If the model stops at its token limit or its content filter, the text stream from `generateAsStream` ends with an
+  `ai:LlmInvalidGenerationError` after the text received, and a refusal ends either stream with an
+  `ai:LlmInvalidResponseError`.
+- With an API key, streaming requires an `https://` service URL (`http://` is accepted only for a loopback host).
+
 ## Run as a Foundry hosted agent
 
 The module can also run your agent as a [Microsoft Foundry hosted agent](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/deploy-hosted-agent)

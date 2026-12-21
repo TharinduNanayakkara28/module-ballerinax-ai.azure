@@ -15,6 +15,8 @@
 // under the License.
 
 import ballerina/ai;
+import ballerina/ai.observe;
+import ballerina/http;
 import ballerina/test;
 import ballerina/time;
 
@@ -302,12 +304,26 @@ function testResponsesChatAsStreamDoesNotRetryOtherBadRequests() returns error? 
 
 @test:Config
 function testIsReasoningSummaryRejection() {
-    test:assertTrue(isReasoningSummaryRejection(error ai:LlmConnectionError(
-            "Azure OpenAI rejected the streaming Responses request (HTTP 400): reasoning summaries are not enabled.")));
-    test:assertFalse(isReasoningSummaryRejection(error ai:LlmConnectionError(
-            "Azure OpenAI rejected the streaming Responses request (HTTP 400): Unsupported parameter.")));
-    test:assertFalse(isReasoningSummaryRejection(error ai:LlmConnectionError(
-            "Azure OpenAI rejected the streaming Responses request (HTTP 500): summaries unavailable.")));
+    test:assertTrue(isReasoningSummaryRejection(rejectionError(400, "reasoning summaries are not enabled.")));
+    test:assertTrue(isReasoningSummaryRejection(rejectionError(400, "Unsupported value.", "reasoning.summary")));
+    test:assertFalse(isReasoningSummaryRejection(rejectionError(400, "Unsupported parameter.")));
+    // The status decides, not the message: a 500 quoting an upstream 400 about the summary is not a rejection of it.
+    test:assertFalse(isReasoningSummaryRejection(rejectionError(500, "upstream returned HTTP 400 while preparing the summary")));
+    // A named parameter other than the summary decides it too, even when the message mentions summaries.
+    test:assertFalse(isReasoningSummaryRejection(rejectionError(400, "Invalid summary of the input", "input")));
+}
+
+@test:Config
+function testStreamingHintOnlyForAStreamingRejection() {
+    test:assertFalse(isStreamingUnsupportedRejection(400, "Invalid temperature for this streaming request"));
+    test:assertTrue(isStreamingUnsupportedRejection(400, "Invalid value.", "stream"));
+    test:assertFalse(isStreamingUnsupportedRejection(400, "Streaming is not supported for this model.", "temperature"));
+}
+
+// The error `postResponsesStream` returns for a rejected request: the HTTP error, carrying Azure's body, is the cause.
+function rejectionError(int statusCode, string message, string? param = ()) returns ai:Error {
+    StreamingRejection rejection = {statusCode, message, param, body: {'error: {message, param}}};
+    return error ai:LlmConnectionError(message, toHttpStatusError(rejection, message));
 }
 
 // `response.completed` is the last event of a Responses stream. A server or proxy that keeps the connection open
@@ -342,6 +358,24 @@ function testChatStreamTruncatedStreamIsAnErrorV1() returns error? {
 function testResponsesStreamTruncatedStreamIsAnError() returns error? {
     check assertTruncatedStreamIsAnError(
         check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_TRUNCATED_DEPLOYMENT));
+}
+
+// `[DONE]` before the response's terminal event ends a response that never finished: an error, not a completion.
+@test:Config
+function testResponsesStreamDoneBeforeTheTerminalEventIsAnError() returns error? {
+    check assertTruncatedStreamIsAnError(
+        check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_EARLY_DONE_DEPLOYMENT));
+}
+
+// An API key is not sent to a non-loopback host over plain HTTP; a loopback host is fine for local mocks.
+@test:Config
+function testStreamingWithAnApiKeyRequiresHttps() returns error? {
+    OpenAiModelProvider provider = check new ("http://example.com/openai/v1", API_KEY, "gpt-4o");
+    stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result = provider->chatAsStream({role: ai:USER, content: "Hi"});
+    if result !is ai:Error {
+        test:assertFail("Expected streaming over plain HTTP to a remote host to be refused");
+    }
+    test:assertTrue(result.message().includes("https://"), result.message());
 }
 
 function assertTruncatedStreamIsAnError(OpenAiModelProvider provider) returns error? {
@@ -625,3 +659,153 @@ function newResponsesStreamProvider(string serviceUrl, string deploymentId) retu
         ? new (serviceUrl, API_KEY, deploymentId, reasoningEffort = LOW, temperature = (), apiType = RESPONSES)
         : new (serviceUrl, API_KEY, deploymentId, API_VERSION, reasoningEffort = LOW, temperature = (),
                 apiType = RESPONSES);
+
+// Opens a chat stream; a remote call can't be an argument of another call.
+function streamChat(OpenAiModelProvider provider, ai:ChatUserMessage message)
+        returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+    stream<ai:ChatMessageChunk, ai:Error?>|ai:Error chunks = provider->chatAsStream(message);
+    return chunks;
+}
+
+// Drains a chunk stream into its chunks and the error it ended with, if any.
+function drainChunks(stream<ai:ChatMessageChunk, ai:Error?> chunks) returns [ai:ChatMessageChunk[], ai:Error?] {
+    ai:ChatMessageChunk[] collected = [];
+    while true {
+        record {|ai:ChatMessageChunk value;|}|ai:Error? next = chunks.next();
+        if next !is record {|ai:ChatMessageChunk value;|} {
+            return [collected, next];
+        }
+        collected.push(next.value);
+    }
+}
+
+// A text stream cut off at the token limit yields the text received, then ends with an error, on both APIs.
+@test:Config {dataProvider: cutOffAnswerProviders}
+function testGenerateAsStreamReportsACutOffAnswer(string api) returns error? {
+    OpenAiModelProvider provider = api == "responses"
+        ? check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_INCOMPLETE_DEPLOYMENT)
+        : check new (SERVICE_URL_V1, API_KEY, LENGTH_STREAM_DEPLOYMENT);
+    stream<string, ai:Error?> text = check provider->generateAsStream(`Say hello.`);
+    string collected = "";
+    ai:Error? failure = ();
+    while true {
+        record {|string value;|}|ai:Error? next = text.next();
+        if next is () {
+            break;
+        }
+        if next is ai:Error {
+            failure = next;
+            break;
+        }
+        collected += next.value;
+    }
+    test:assertEquals(collected, api == "responses" ? "Hello world" : "Partial");
+    test:assertTrue(failure is ai:LlmInvalidGenerationError, "A cut-off answer must end with an error");
+}
+
+function cutOffAnswerProviders() returns map<[string]> => {"chat completions": ["chat"], "responses": ["responses"]};
+
+// A finish reason this module doesn't know still ends the stream with a finish chunk, carrying `OTHER`; so does an
+// incomplete Responses stream with an unknown reason.
+@test:Config {dataProvider: unknownFinishReasonProviders}
+function testUnknownFinishReasonMapsToOther(string api) returns error? {
+    OpenAiModelProvider provider = api == "responses"
+        ? check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_INCOMPLETE_UNKNOWN_DEPLOYMENT)
+        : check new (SERVICE_URL_V1, API_KEY, NEW_REASON_STREAM_DEPLOYMENT);
+    var [chunks, failure] = drainChunks(check streamChat(provider, {role: ai:USER, content: "Hi"}));
+    test:assertEquals(failure, ());
+    test:assertEquals(chunks[chunks.length() - 1]?.finishReason, ai:OTHER);
+}
+
+function unknownFinishReasonProviders() returns map<[string]> => {"chat completions": ["chat"], "responses": ["responses"]};
+
+// A refusal isn't an answer: the stream ends with an error that carries it, on both APIs.
+@test:Config {dataProvider: refusalStreamProviders}
+function testStreamedRefusalEndsWithAnError(string api) returns error? {
+    OpenAiModelProvider provider = api == "responses"
+        ? check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_REFUSAL_DEPLOYMENT)
+        : check new (SERVICE_URL_V1, API_KEY, REFUSAL_STREAM_DEPLOYMENT);
+    var [_, failure] = drainChunks(check streamChat(provider, {role: ai:USER, content: "Do it"}));
+    if failure !is ai:LlmInvalidResponseError {
+        test:assertFail("Expected the refusal to end the stream with an error");
+    }
+    test:assertTrue(failure.message().includes("I can't help with that."), failure.message());
+}
+
+function refusalStreamProviders() returns map<[string]> => {"chat completions": ["chat"], "responses": ["responses"]};
+
+// An error Azure sends mid-stream ends the stream with Azure's own message.
+@test:Config
+function testChatStreamErrorFrameReportsAzuresMessage() returns error? {
+    OpenAiModelProvider provider = check new (SERVICE_URL_V1, API_KEY, ERROR_FRAME_STREAM_DEPLOYMENT);
+    var [_, failure] = drainChunks(check streamChat(provider, {role: ai:USER, content: "Hi"}));
+    if failure !is ai:LlmConnectionError {
+        test:assertFail("Expected the error frame to end the stream");
+    }
+    test:assertTrue(failure.message().includes("Rate limit reached"), failure.message());
+}
+
+// Interleaved fragments of parallel tool calls keep their own index.
+@test:Config
+function testChatStreamParallelToolCalls() returns error? {
+    OpenAiModelProvider provider = check new (SERVICE_URL_V1, API_KEY, PARALLEL_STREAM_DEPLOYMENT);
+    var [chunks, failure] = drainChunks(check streamChat(provider, {role: ai:USER, content: "Weather?"}));
+    test:assertEquals(failure, ());
+    map<string> argumentsByIndex = {};
+    map<string> idByIndex = {};
+    foreach ai:ChatMessageChunk chunk in chunks {
+        foreach ai:ToolCallChunk call in chunk?.toolCalls ?: [] {
+            string key = call.index.toString();
+            argumentsByIndex[key] = (argumentsByIndex[key] ?: "") + (call?.arguments ?: "");
+            string? id = call?.id;
+            if id is string {
+                idByIndex[key] = id;
+            }
+        }
+    }
+    test:assertEquals(idByIndex, {"0": PARIS_CALL_ID, "1": TOKYO_CALL_ID});
+    test:assertEquals(argumentsByIndex, {"0": "{\"city\":\"Paris\"}", "1": "{\"city\":\"Tokyo\"}"});
+}
+
+// A Responses function call without an item id is correlated by its output index, so it keeps its name and id.
+@test:Config
+function testResponsesStreamToolCallWithoutAnItemId() returns error? {
+    OpenAiModelProvider provider = check newResponsesStreamProvider(SERVICE_URL_V1, RESPONSES_STREAM_NO_ITEM_ID_DEPLOYMENT);
+    var [chunks, failure] = drainChunks(check streamChat(provider, {role: ai:USER, content: "Weather?"}));
+    test:assertEquals(failure, ());
+    ai:ToolCallChunk[] calls = [];
+    foreach ai:ChatMessageChunk chunk in chunks {
+        foreach ai:ToolCallChunk call in chunk?.toolCalls ?: [] {
+            calls.push(call);
+        }
+    }
+    test:assertEquals(calls.length(), 2);
+    test:assertEquals(calls[0]?.name, PARALLEL_TOOL_NAME);
+    test:assertEquals(calls[1].index, calls[0].index);
+}
+
+// Once the answer and its finish reason are in, a connection reset before `[DONE]` doesn't fail it, and the
+// connection is released.
+@test:Config
+function testChatStreamKeepsACompletedAnswerDespiteALateReset() returns error? {
+    FailingAfterEventsStream sseSource = new (chatStreamEvents([{content: "Hello"}], "stop").slice(0, 2));
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = new (new AzureOpenAiChunkIterator(
+            new stream<http:SseEvent, error?>(sseSource), observe:createChatSpan("gpt-4o")));
+    var [collected, failure] = drainChunks(chunks);
+    test:assertEquals(failure, ());
+    test:assertEquals(collected[0]?.content, "Hello");
+    test:assertTrue(sseSource.closed);
+}
+
+// Closing a stream early releases the connection, and closing it again does nothing.
+@test:Config
+function testChatStreamCloseReleasesTheConnectionOnce() returns error? {
+    FailingAfterEventsStream sseSource = new (chatStreamEvents([{content: "Hello"}, {content: " world"}], "stop"));
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = new (new AzureOpenAiChunkIterator(
+            new stream<http:SseEvent, error?>(sseSource), observe:createChatSpan("gpt-4o")));
+    _ = check chunks.next();
+    check chunks.close();
+    test:assertTrue(sseSource.closed);
+    check chunks.close();
+    test:assertEquals(chunks.next(), ());
+}

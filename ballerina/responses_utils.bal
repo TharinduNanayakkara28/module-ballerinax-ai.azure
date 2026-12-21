@@ -19,6 +19,7 @@ import ballerina/ai.observe;
 import ballerina/data.jsondata;
 import ballerina/http;
 import ballerina/log;
+import ballerina/observe as tracing;
 import ballerinax/azure.openai.responses;
 
 // ===== Responses API request item shapes =====
@@ -430,8 +431,10 @@ isolated function postResponsesStream(http:Client streamClient, boolean useV1, s
     // reaching `getSseEventStream` and failing on a body that is not an event stream. Message extraction is
     // shared with the Chat Completions stream opener so both surfaces report a rejection identically.
     if response.statusCode != http:STATUS_OK {
-        return error ai:LlmConnectionError(string `Azure OpenAI rejected the streaming Responses request ` +
-                string `(HTTP ${response.statusCode}): ${extractAzureErrorMessage(response)}`);
+        StreamingRejection rejection = readStreamingRejection(response);
+        string message = string `Azure OpenAI rejected the streaming Responses request ` +
+                string `(HTTP ${rejection.statusCode}): ${truncateForMessage(rejection.message)}`;
+        return error ai:LlmConnectionError(message, toHttpStatusError(rejection, message));
     }
     stream<http:SseEvent, error?>|error sseStream = response.getSseEventStream();
     if sseStream is error {
@@ -459,6 +462,8 @@ type ResponsesStreamEventType record {
 type ResponsesStreamOutputItemAdded record {
     # The output item that was just added
     ResponsesStreamItem item;
+    # The position of the item in the response's output
+    int? output_index = ();
 };
 
 # The `item` payload of an output-item-added event; only the fields needed to open a tool-call slot are modeled.
@@ -490,7 +495,9 @@ type ResponsesStreamReasoningDelta record {
 # keyed by `item_id` to the slot opened by the corresponding `response.output_item.added` event.
 type ResponsesStreamFunctionCallArgumentsDelta record {
     # Id of the `function_call` item this fragment belongs to
-    string item_id;
+    string? item_id = ();
+    # The position of the `function_call` item in the response's output
+    int? output_index = ();
     # The arguments JSON-string fragment
     string delta;
 };
@@ -522,7 +529,7 @@ type ResponsesStreamError record {
 
 # Why generation stopped early on a `response.incomplete` terminal event. The connector's
 # `OpenAIResponseIncompleteDetails` types `reason` as a closed `"max_output_tokens"|"content_filter"` union;
-# it is kept as a plain string here so an unrecognized reason degrades to `STOP` instead of failing the bind.
+# it is kept as a plain string here so an unrecognized reason maps to `OTHER` instead of failing the bind.
 type ResponsesStreamIncompleteDetails record {
     # The reason generation stopped early, e.g. `max_output_tokens`, `content_filter`
     string reason?;
@@ -579,14 +586,16 @@ type ResponsesStreamErrorEvent record {
 # + return - The normalized finish reason
 isolated function mapResponsesFinishReason(ResponsesStreamTerminalResponse response) returns ai:FinishReason {
     ResponsesStreamIncompleteDetails? details = response?.incomplete_details;
-    if details is ResponsesStreamIncompleteDetails {
-        string? reason = details.reason;
-        if reason == "max_output_tokens" {
-            return ai:LENGTH;
-        }
-        if reason == "content_filter" {
-            return ai:CONTENT_FILTER;
-        }
+    string? reason = details is ResponsesStreamIncompleteDetails ? details.reason : ();
+    if reason == "max_output_tokens" {
+        return ai:LENGTH;
+    }
+    if reason == "content_filter" {
+        return ai:CONTENT_FILTER;
+    }
+    if response.status == "incomplete" || reason is string {
+        // An incomplete response stopped early for a reason this module doesn't know: not a natural stop.
+        return ai:OTHER;
     }
     responses:OpenAIOutputItem[]? output = response.output;
     if output is responses:OpenAIOutputItem[] {
@@ -653,9 +662,11 @@ isolated function buildResponsesTerminalChunk(ResponsesStreamTerminalResponse re
 # without inspecting their shape, so new Azure event types remain forward-compatible.
 class ResponsesChunkIterator {
     private final stream<http:SseEvent, error?> sseStream;
-    # The chat span opened by `chatAsStream`. The iterator owns it: a streaming request is not finished when
-    # `chatAsStream` returns, only when the last chunk has been read, so the span is closed here.
-    private final observe:ChatSpan span;
+    # The span opened by `chatAsStream` / `generateAsStream`. The iterator owns it: a streaming request is not
+    # finished when the method returns, only when the last chunk has been read, so the span is closed here.
+    private final observe:LlmSpan span;
+    # The tool-call index of each function call, keyed by its `output_index` and by its item id, so a fragment
+    # that names its call either way finds it.
     private map<int> toolCallIndexByItemId = {};
     private int nextToolCallIndex = 0;
     # `true` once the stream has terminated (via `[DONE]`, exhaustion, an error, or an explicit `close`), so a
@@ -670,14 +681,23 @@ class ResponsesChunkIterator {
     private string? responseId = ();
     # `true` once the response id has been recorded on the span; it repeats across the lifecycle events.
     private boolean responseIdRecorded = false;
+    # The finish reason as Azure reported it (the incomplete reason, or the status), recorded on the span.
+    private string? rawFinishReason = ();
+    # Whether the streamed answer is kept for the span. Off when tracing is disabled.
+    private final boolean recordOutput;
+    private StreamedOutput output = {};
+    # The refusal fragments, if the model refused.
+    private string refusal = "";
 
-    isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan span) {
+    isolated function init(stream<http:SseEvent, error?> sseStream, observe:LlmSpan span,
+            boolean recordOutput = tracing:isTracingEnabled()) {
         self.sseStream = sseStream;
         self.span = span;
+        self.recordOutput = recordOutput;
     }
 
     public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
-        if self.done {
+        if self.isDone() {
             return ();
         }
         if self.completed {
@@ -716,8 +736,15 @@ class ResponsesChunkIterator {
                 continue;
             }
             if trimmedData == "[DONE]" {
-                self.finish();
-                return ();
+                if self.completed {
+                    self.finish();
+                    return ();
+                }
+                // `[DONE]` before `response.completed` / `response.incomplete` ends a response that never finished,
+                // as the end of the transport would.
+                ai:Error err = error ai:LlmInvalidResponseError("Model stream ended before the response was complete");
+                self.finish(err);
+                return err;
             }
             json|error payload = trimmedData.fromJsonString();
             if payload is error {
@@ -746,7 +773,20 @@ class ResponsesChunkIterator {
             if result is () {
                 continue;
             }
+            if result.value?.finishReason !is () && self.refusal.length() > 0 {
+                ai:Error err = refusalError(self.refusal);
+                self.finish(err);
+                return err;
+            }
             self.recordObservations(result.value);
+            if self.recordOutput {
+                collectOutput(self.output, result.value);
+            }
+            if self.completed {
+                // The terminal chunk: the response is over, so the span is closed and the connection released
+                // before it is returned, as a caller that has its finish reason may stop reading right here.
+                self.finish();
+            }
             return result;
         }
     }
@@ -763,7 +803,8 @@ class ResponsesChunkIterator {
         }
         ai:FinishReason? finishReason = chunk.finishReason;
         if finishReason is ai:FinishReason {
-            self.span.addFinishReason(finishReason);
+            // The provider's own value when there is one, as the `ai:FinishReason` contract asks.
+            self.span.addFinishReason(self.rawFinishReason ?: finishReason);
             self.span.addOutputType(observe:TEXT);
             self.completed = true;
         }
@@ -786,7 +827,15 @@ class ResponsesChunkIterator {
                 return error ai:LlmInvalidResponseError(
                         "Unexpected shape for a 'response.output_item.added' event", added);
             }
-            return self.handleOutputItemAdded(added.item);
+            return self.handleOutputItemAdded(added.item, added.output_index);
+        }
+        if eventType == "response.refusal.delta" {
+            // `ai:ChatMessageChunk` has no field for a refusal; it ends the stream once the response is complete.
+            ResponsesStreamTextDelta|error refusalDelta = payload.cloneWithType();
+            if refusalDelta is ResponsesStreamTextDelta {
+                self.refusal += refusalDelta.delta;
+            }
+            return ();
         }
         if eventType == "response.output_text.delta" {
             ResponsesStreamTextDelta|error textDelta = payload.cloneWithType();
@@ -816,7 +865,7 @@ class ResponsesChunkIterator {
                 return error ai:LlmInvalidResponseError(
                         "Unexpected shape for a 'response.function_call_arguments.delta' event", argsDelta);
             }
-            int index = self.indexForItemId(argsDelta.item_id);
+            int index = self.toolCallIndex(argsDelta.output_index, argsDelta.item_id);
             return self.emit({role: ai:ASSISTANT, toolCalls: [{index, arguments: argsDelta.delta}]});
         }
         // `incomplete` is a normal early stop (token cap, content filter), not a failure: it is mapped onto a
@@ -828,8 +877,15 @@ class ResponsesChunkIterator {
                 return error ai:LlmInvalidResponseError(
                         string `Unexpected shape for a '${eventType}' event`, terminal);
             }
-            self.recordTerminalUsage(terminal.response);
-            ai:ChatMessageChunk chunk = buildResponsesTerminalChunk(terminal.response);
+            ResponsesStreamTerminalResponse response = terminal.response;
+            if eventType == "response.incomplete" && response.status is () {
+                response.status = "incomplete";
+            }
+            self.recordTerminalUsage(response);
+            ResponsesStreamIncompleteDetails? details = response?.incomplete_details;
+            string? incompleteReason = details is ResponsesStreamIncompleteDetails ? details.reason : ();
+            self.rawFinishReason = incompleteReason ?: response.status;
+            ai:ChatMessageChunk chunk = buildResponsesTerminalChunk(response);
             return {value: self.stamp(chunk)};
         }
         if eventType == "response.failed" {
@@ -849,16 +905,17 @@ class ResponsesChunkIterator {
         return ();
     }
 
-    private isolated function handleOutputItemAdded(ResponsesStreamItem item)
+    private isolated function handleOutputItemAdded(ResponsesStreamItem item, int? outputIndex)
             returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
         if item.'type != "function_call" {
             return ();
         }
         string? itemId = item?.id;
-        if itemId is () {
-            return ();
+        if itemId is () && outputIndex is () {
+            return error ai:LlmInvalidResponseError(
+                    "A streamed function call has neither an item id nor an output index to correlate its arguments by");
         }
-        int index = self.indexForItemId(itemId);
+        int index = self.toolCallIndex(outputIndex, itemId);
         ai:ToolCallChunk toolCall = {index};
         string? callId = item?.call_id;
         if callId is string {
@@ -913,14 +970,31 @@ class ResponsesChunkIterator {
         return chunk;
     }
 
-    private isolated function indexForItemId(string itemId) returns int {
-        int? existing = self.toolCallIndexByItemId[itemId];
+    # Returns the tool-call index of the function call at `outputIndex` / `itemId`, allocating the next one the
+    # first time the call is seen. Both keys are registered, so a later fragment that carries only one of them
+    # still finds the call.
+    #
+    # + outputIndex - The call's position in the response's output, if the event carries it
+    # + itemId - The call's item id, if the event carries it
+    # + return - The dense, 0-based tool-call index
+    private isolated function toolCallIndex(int? outputIndex, string? itemId) returns int {
+        string? byIndex = outputIndex is int ? string `output:${outputIndex}` : ();
+        string? byId = itemId is string ? string `item:${itemId}` : ();
+        int? existing = (byIndex is string ? self.toolCallIndexByItemId[byIndex] : ())
+            ?: (byId is string ? self.toolCallIndexByItemId[byId] : ());
+        int index;
         if existing is int {
-            return existing;
+            index = existing;
+        } else {
+            index = self.nextToolCallIndex;
+            self.nextToolCallIndex += 1;
         }
-        int index = self.nextToolCallIndex;
-        self.nextToolCallIndex += 1;
-        self.toolCallIndexByItemId[itemId] = index;
+        if byIndex is string {
+            self.toolCallIndexByItemId[byIndex] = index;
+        }
+        if byId is string {
+            self.toolCallIndexByItemId[byId] = index;
+        }
         return index;
     }
 
@@ -931,28 +1005,46 @@ class ResponsesChunkIterator {
     #
     # + err - The error that terminated the stream, if any
     private isolated function finish(ai:Error? err = ()) {
-        if self.done {
+        if self.markDone() {
             return;
         }
-        self.done = true;
         error? result = self.sseStream.close();
         if result is error {
             log:printDebug("Failed to close the Azure OpenAI Responses SSE stream", result);
         }
-        self.span.close(err);
+        recordStreamOutput(self.span, self.recordOutput, self.output);
+        closeStreamSpan(self.span, err);
     }
 
     public isolated function close() returns ai:Error? {
-        if self.done {
+        if self.markDone() {
             return ();
         }
-        self.done = true;
         error? result = self.sseStream.close();
-        self.span.close(result is error ? result : ());
+        recordStreamOutput(self.span, self.recordOutput, self.output);
+        closeStreamSpan(self.span, result is error ? result : ());
         if result is error {
             return error ai:Error("Error while closing the model stream", result);
         }
         return ();
+    }
+
+    private isolated function isDone() returns boolean {
+        lock {
+            return self.done;
+        }
+    }
+
+    # Marks the stream done. Read and set under `lock`, since `close` can run on another strand while `next` is
+    # blocked reading.
+    #
+    # + return - Whether it was already done
+    private isolated function markDone() returns boolean {
+        lock {
+            boolean wasDone = self.done;
+            self.done = true;
+            return wasDone;
+        }
     }
 }
 
