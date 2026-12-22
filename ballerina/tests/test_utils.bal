@@ -473,6 +473,8 @@ const RESPONSES_STREAM_EARLY_DONE_DEPLOYMENT = "responses-streaming-early-done";
 const RESPONSES_STREAM_REFUSAL_DEPLOYMENT = "responses-streaming-refusal";
 const RESPONSES_STREAM_NO_ITEM_ID_DEPLOYMENT = "responses-streaming-no-item-id";
 const RESPONSES_STREAM_INCOMPLETE_UNKNOWN_DEPLOYMENT = "responses-streaming-incomplete-unknown";
+const RESPONSES_STREAM_REFUSAL_EOF_DEPLOYMENT = "responses-streaming-refusal-eof";
+const RESPONSES_STREAM_NESTED_ERROR_DEPLOYMENT = "responses-streaming-nested-error";
 
 const RESPONSES_STREAM_ID = "resp_stream_1";
 const RESPONSES_STREAM_FAILURE_MESSAGE = "The request was blocked by the content filter.";

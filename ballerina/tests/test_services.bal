@@ -53,6 +53,12 @@ const NEW_REASON_STREAM_DEPLOYMENT = "streaming-new-reason";
 const REFUSAL_STREAM_DEPLOYMENT = "streaming-refusal";
 const ERROR_FRAME_STREAM_DEPLOYMENT = "streaming-error-frame";
 const PARALLEL_STREAM_DEPLOYMENT = "streaming-parallel";
+const PROMPT_FILTER_STREAM_DEPLOYMENT = "streaming-prompt-filter";
+const LATE_ERROR_STREAM_DEPLOYMENT = "streaming-late-error";
+const REFUSAL_NO_FINISH_STREAM_DEPLOYMENT = "streaming-refusal-no-finish";
+const NULL_USAGE_STREAM_DEPLOYMENT = "streaming-null-usage";
+const REFUSAL_EOF_STREAM_DEPLOYMENT = "streaming-refusal-eof";
+const DONE_NO_FINISH_STREAM_DEPLOYMENT = "streaming-done-no-finish";
 
 // The reasoning-effort values accepted by the Azure OpenAI specification.
 final readonly & string[] VALID_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"];
@@ -196,6 +202,34 @@ function selectChatStreamEvents(string deploymentId) returns http:SseEvent[] {
     if deploymentId == ERROR_FRAME_STREAM_DEPLOYMENT {
         return [...chatStreamEvents([{content: "Partial"}], ()), {data: "{\"error\":{\"message\":\"Rate limit reached\"}}"}];
     }
+    if deploymentId == PROMPT_FILTER_STREAM_DEPLOYMENT {
+        // Azure's opening chunk: an empty id, no choices, and the prompt's content-filter results.
+        return [{data: {id: "", choices: [], prompt_filter_results: [{prompt_index: 0, content_filter_results: {}}]}.toJsonString()},
+            ...chatStreamEvents([{content: "Hi"}], "stop")];
+    }
+    if deploymentId == LATE_ERROR_STREAM_DEPLOYMENT {
+        http:SseEvent[] events = chatStreamEvents([{content: "Hi"}], "stop");
+        // The error frame arrives after the finish reason, before `[DONE]`.
+        return [...events.slice(0, events.length() - 1), {data: "{\"error\":{\"message\":\"late failure\"}}"}, {data: "[DONE]"}];
+    }
+    if deploymentId == REFUSAL_NO_FINISH_STREAM_DEPLOYMENT {
+        return [...chatStreamEvents([{refusal: "I can't help with that."}], ()), {data: "[DONE]"}];
+    }
+    if deploymentId == NULL_USAGE_STREAM_DEPLOYMENT {
+        http:SseEvent[] events = chatStreamEvents([{content: "Hi"}], "stop");
+        return [...events.slice(0, events.length() - 1),
+            {data: {id: "chunk-1", choices: [], usage: {prompt_tokens: 5, completion_tokens: 3, total_tokens: 8,
+                completion_tokens_details: {audio_tokens: (), reasoning_tokens: 0}, prompt_tokens_details: ()}}.toJsonString()},
+            {data: "[DONE]"}];
+    }
+    if deploymentId == REFUSAL_EOF_STREAM_DEPLOYMENT {
+        // The refusal arrives, then the connection closes: no finish reason and no `[DONE]`.
+        return chatStreamEvents([{refusal: "I can't help with that."}], ());
+    }
+    if deploymentId == DONE_NO_FINISH_STREAM_DEPLOYMENT {
+        // A gateway cut the response short and sent `[DONE]` without a finish reason.
+        return [...chatStreamEvents([{content: "Partial"}], ()), {data: "[DONE]"}];
+    }
     if deploymentId == PARALLEL_STREAM_DEPLOYMENT {
         return chatStreamEvents([
             {tool_calls: [{index: 0, id: PARIS_CALL_ID, 'type: "function", 'function: {name: PARALLEL_TOOL_NAME, arguments: ""}}]},
@@ -258,6 +292,12 @@ function handleResponsesStream(map<json> payload) returns stream<http:SseEvent, 
             {'type: "response.refusal.delta", output_index: 0, delta: "I can't help with that."},
             {'type: "response.completed", response: {id: "resp_1", status: "completed"}}
         ]).toStream();
+    }
+    if model == RESPONSES_STREAM_REFUSAL_EOF_DEPLOYMENT {
+        return toSseEvents([{'type: "response.refusal.delta", output_index: 0, delta: "I can't help with that."}]).toStream();
+    }
+    if model == RESPONSES_STREAM_NESTED_ERROR_DEPLOYMENT {
+        return toSseEvents([{'type: "error", 'error: {message: "Rate limit reached", code: "rate_limit_exceeded"}}]).toStream();
     }
     if model == RESPONSES_STREAM_NO_ITEM_ID_DEPLOYMENT {
         return toSseEvents([

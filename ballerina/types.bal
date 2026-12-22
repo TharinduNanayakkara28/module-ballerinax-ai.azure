@@ -16,7 +16,6 @@
 
 import ballerina/ai;
 import ballerina/http;
-import ballerinax/azure.openai.chat;
 
 # Configurations for controlling the behaviours when communicating with a remote HTTP endpoint.
 @display {label: "Connection Configuration"}
@@ -126,20 +125,9 @@ public enum ReasoningEffort {
 
 // ===== Streaming (`chatAsStream`) wire types =====
 //
-// The generated `azure.openai.chat` connector already models the Chat Completions streaming schema
-// (`OpenAIChatCompletionStreamResponseDelta`, `OpenAIChatCompletionMessageToolCallChunk`, ...), including the
-// Azure-specific `reasoning_content` extension. It is not reused directly for parsing here because it declares
-// `content`/`refusal`/`reasoning_content`/`usage` as optional but not nilable, whereas Azure sends each of these
-// as an explicit JSON `null` on chunks that don't carry that field; binding the raw SSE payload straight to the
-// generated type therefore fails `cloneWithType` on those chunks.
-//
-// These module-local mirrors keep the same field set but declare EVERY field Azure may send as `null` nilable,
-// including inside the tool-call chunks - Azure omits `id`/`type` on the tool-call fragments that follow the
-// first one on some api-versions and sends them as explicit `null` on others, and the connector's
-// `OpenAIChatCompletionMessageToolCallChunk` types both as non-nilable. Since a bind failure now fails the whole
-// stream (see `AzureOpenAiChunkIterator`), tolerating those nulls here is what keeps a well-formed response from
-// being reported as a wire error. Fields this module does not surface (`system_fingerprint`, `object`,
-// `created`, `logprobs`, ...) are simply not modeled: every record here is open, so they bind and are ignored.
+// Local versions of the connector's streaming types. Azure sends `null` for fields a chunk doesn't carry, and the
+// connector's types don't allow `null` there, so binding to them would fail well-formed chunks. Fields that aren't
+// used are left out; the records are open, so they are ignored.
 
 # Wire shape of a Chat Completions streaming chunk (`chat.completion.chunk`), as sent by Azure over SSE.
 type ChatCompletionChunk record {
@@ -149,10 +137,17 @@ type ChatCompletionChunk record {
     string model?;
     # Choices in this chunk; empty in the final usage-only chunk
     ChatCompletionChunkChoice[] choices;
-    # Token usage, present only in the final chunk when `stream_options.include_usage` is set. Azure sends this
-    # key with an explicit JSON `null` on every other chunk, so the field must be nilable, not just optional, or
-    # `cloneWithType` rejects every intermediate chunk.
-    chat:OpenAICompletionUsage? usage?;
+    # Token usage, on the final chunk when `stream_options.include_usage` is set; `null` on the others
+    ChatCompletionChunkUsage? usage?;
+};
+
+# Token usage on the final Chat Completions chunk. Only the recorded counts are modeled, so `null` token details
+# (for example `"audio_tokens": null`) don't fail the chunk.
+type ChatCompletionChunkUsage record {
+    # The number of tokens in the prompt
+    int? prompt_tokens?;
+    # The number of tokens in the completion
+    int? completion_tokens?;
 };
 
 # A single choice within a streamed chunk.
@@ -165,11 +160,8 @@ type ChatCompletionChunkChoice record {
     string? finish_reason?;
 };
 
-# The incremental delta for a streamed choice. Azure sends `content`/`refusal`/`reasoning_content` as explicit
-# JSON `null` on chunks that don't carry that field (e.g. a tool-call-only delta), so these must be nilable, not
-# just optional, or `cloneWithType` rejects the chunk. The wire `role` field (sent only on the first delta) is
-# not modeled: the normalized `ai:ChatMessageChunk` now reports `role: ai:ASSISTANT` on every emitted chunk
-# regardless, so the wire value is never read.
+# The incremental delta for a streamed choice. Its fields are nilable, as Azure sends `null` for the ones a chunk
+# doesn't carry. `role` isn't modeled: every `ai:ChatMessageChunk` has `role: ai:ASSISTANT`.
 type ChatCompletionChunkDelta record {
     # Text content chunk
     string? content?;
@@ -177,14 +169,12 @@ type ChatCompletionChunkDelta record {
     string? refusal?;
     # Incremental tool calls being streamed
     ChatCompletionMessageToolCallChunk[]? tool_calls?;
-    # Azure-specific extension carrying the reasoning/chain-of-thought fragment streamed by supported reasoning
-    # ("thinking") models, e.g. `o3`, `o4-mini`
+    # Azure's extension for the reasoning fragment of reasoning models
     string? reasoning_content?;
 };
 
-# An incremental tool call within a streamed delta. Mirrors the connector's
-# `OpenAIChatCompletionMessageToolCallChunk` with `id`/`type` nilable: Azure sends both only on the first
-# fragment of a call and may send them as explicit `null` on the fragments that follow.
+# An incremental tool call within a streamed delta. `id` and `type` come on the first fragment of a call, and may
+# be `null` on the ones that follow.
 type ChatCompletionMessageToolCallChunk record {
     # Index used to accumulate fragments of the same tool call across chunks
     int index;
@@ -196,8 +186,7 @@ type ChatCompletionMessageToolCallChunk record {
     ChatCompletionMessageToolCallChunkFunction? 'function?;
 };
 
-# The function fragment of a streamed tool call, with both fields nilable for the same reason as
-# `ChatCompletionMessageToolCallChunk`.
+# The function fragment of a streamed tool call.
 type ChatCompletionMessageToolCallChunkFunction record {
     # Name of the function to call; only on the first fragment of the call
     string? name?;

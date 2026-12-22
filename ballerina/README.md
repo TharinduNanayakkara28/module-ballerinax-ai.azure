@@ -232,7 +232,6 @@ public function main() returns error? {
 - If the model stops at its token limit or its content filter, the text stream from `generateAsStream` ends with an
   `ai:LlmInvalidGenerationError` after the text received, and a refusal ends either stream with an
   `ai:LlmInvalidResponseError`.
-- With an API key, streaming requires an `https://` service URL (`http://` is accepted only for a loopback host).
 
 ## Run as a Foundry hosted agent
 

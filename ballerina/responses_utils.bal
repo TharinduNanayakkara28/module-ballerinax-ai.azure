@@ -387,18 +387,9 @@ isolated function toResponsesConnectionConfig(string apiKey, ConnectionConfig cc
     validation: cc.validation
 };
 
-# Opens a streaming (`stream: true`) Responses request against the configured surface and returns the raw
-# Server-Sent Event stream.
-#
-# The generated `responses:Client` (used for the non-streaming path) binds its response to a single value and
-# cannot consume Server-Sent Events, so both surfaces stream through a raw HTTP client:
-#
-# - **v1 GA** (`useV1` is `true`): `streamClient` posts `{serviceUrl}/responses`. `api-version` is only
-#   sent when the caller opted into `preview`/`v1` (`v1ApiVersion`).
-# - **Legacy** (otherwise): `streamClient`, on the legacy base, posts
-#   `{legacyBase}/responses?api-version={apiVersion}`.
-#
-# Both routes send the `api-key` header and set `stream: true` on the request before serializing it.
+# Sends a streaming Responses request (with `stream` already set) and returns its Server-Sent Event stream,
+# through a raw HTTP client, since the generated `responses:Client` can't read an event stream. v1 GA posts
+# `{serviceUrl}/responses`; the legacy surface posts `{legacyBase}/responses?api-version={apiVersion}`.
 #
 # + streamClient - The raw HTTP client for streaming, on the base of the selected surface
 # + useV1 - `true` to target the v1 GA surface; `false` for the legacy route
@@ -410,9 +401,11 @@ isolated function toResponsesConnectionConfig(string apiKey, ConnectionConfig cc
 isolated function postResponsesStream(http:Client streamClient, boolean useV1, string|BearerAuth auth,
         string? apiVersion, string? v1ApiVersion, responses:OpenAICreateResponse request)
         returns stream<http:SseEvent, error?>|ai:Error {
-    request.'stream = true;
-
-    map<string> headers = check authHeaders(auth);
+    map<string>|ai:Error headers = authHeaders(auth);
+    if headers is ai:Error {
+        // A failure to get a token is a connection failure, as on the non-streaming path.
+        return error ai:LlmConnectionError("Error while connecting to the model for streaming", headers);
+    }
     http:Response|error response;
     if useV1 {
         // The same serialization as the non-streaming v1 path (and the generated connector).
@@ -502,11 +495,8 @@ type ResponsesStreamFunctionCallArgumentsDelta record {
     string delta;
 };
 
-# Token usage on the terminal streaming envelope. The connector's `OpenAIResponseUsage` requires both
-# `input_tokens_details` and `output_tokens_details`; Azure does not always send them on the streaming terminal
-# event, and a missing one would fail `cloneWithType` and turn a fully-delivered stream into an error at the very
-# last event. Every count is therefore optional here, and the detail breakdowns (which this module does not
-# surface) are simply not modeled.
+# Token usage on the terminal streaming event. Every count is optional, as Azure doesn't always send the detail
+# records the connector's type requires.
 type ResponsesStreamUsage record {
     # The number of input tokens
     int input_tokens?;
@@ -516,10 +506,8 @@ type ResponsesStreamUsage record {
     int total_tokens?;
 };
 
-# The error detail on a `response.failed` terminal event. The connector's `OpenAIResponseError` types `code` as
-# `OpenAIResponseErrorCode`, a closed union of image/prompt-related codes only; any other code Azure returns
-# (`content_filter`, `insufficient_quota`, `server_error` variants, ...) fails the bind and loses Azure's own
-# error message. `code` is kept as a plain string here so the message always survives.
+# The error detail on a `response.failed` terminal event. `code` is a plain string, as the connector's closed set
+# of codes would reject the ones Azure also sends (`content_filter`, `insufficient_quota`, ...).
 type ResponsesStreamError record {
     # The error code for the response
     string code?;
@@ -527,22 +515,15 @@ type ResponsesStreamError record {
     string message?;
 };
 
-# Why generation stopped early on a `response.incomplete` terminal event. The connector's
-# `OpenAIResponseIncompleteDetails` types `reason` as a closed `"max_output_tokens"|"content_filter"` union;
-# it is kept as a plain string here so an unrecognized reason maps to `OTHER` instead of failing the bind.
+# Why generation stopped early on a `response.incomplete` terminal event. `reason` is a plain string, so a reason
+# this module doesn't know maps to `OTHER` instead of failing the event.
 type ResponsesStreamIncompleteDetails record {
     # The reason generation stopped early, e.g. `max_output_tokens`, `content_filter`
     string reason?;
 };
 
-# The `response` envelope embedded in a `response.completed` / `.failed` / `.incomplete` terminal streaming
-# event. Deliberately looser than `InlineResponse200` (the non-streaming response type): only the fields this
-# module reads are modeled, all as optional, and `error`/`incomplete_details` are additionally nilable since
-# Azure sends both with an explicit JSON `null` on the terminal streaming envelope too (mirroring
-# `InlineResponse200`'s own required-but-nilable fields) - declaring them as plain (non-nilable) optional fields
-# makes `cloneWithType` reject that explicit `null` and fail even on a well-formed `response.completed` event.
-# `usage`/`error`/`incomplete_details` use the loose module-local shapes above rather than the connector types,
-# whose closed unions and required sub-records would reject well-formed terminal events.
+# The `response` object of a terminal streaming event. Only the fields used are modeled, all optional, and
+# `usage`, `error` and `incomplete_details` are nilable, as Azure sends `null` for them.
 type ResponsesStreamTerminalResponse record {
     # Unique identifier for this response
     string id?;
@@ -572,15 +553,9 @@ type ResponsesStreamErrorEvent record {
     string message;
 };
 
-# Maps a terminal Responses envelope onto the Chat-Completions-style finish reason. Returns `ai:FinishReason`
-# rather than `ai:FinishReason?` because a terminal event always yields a definite outcome - falling back to
-# `STOP` when the envelope carries neither an incomplete reason nor a tool call.
-#
-# An `incomplete` response ended early for a reason Chat Completions reports as an ordinary finish reason
-# (`length`, `content_filter`) rather than as an error, so it is mapped the same way here: the partial output the
-# model did produce stays usable instead of being discarded by a failed stream. Otherwise the reason is inferred
-# from the `output` shape - `TOOL_CALLS` when the model's turn ended in a function call, `STOP` otherwise - since
-# the Responses API has no direct equivalent of Chat Completions' `finish_reason: "tool_calls"`.
+# Maps a terminal Responses event onto a finish reason: an incomplete response to `LENGTH`, `CONTENT_FILTER` or
+# `OTHER` by its reason, and a completed one to `TOOL_CALLS` when its output ends in a function call, `STOP`
+# otherwise.
 #
 # + response - The terminal Responses envelope
 # + return - The normalized finish reason
@@ -628,15 +603,20 @@ isolated function buildStreamTerminalError(ResponsesStreamTerminalResponse respo
     return error ai:LlmConnectionError("Response generation failed");
 }
 
-# Builds the final chunk for a `response.completed` / `response.incomplete` event: a content-less chunk carrying
-# only the finish reason, matching the final finish-only chunk the Chat Completions path sends. Token usage is not
-# carried onto the chunk - `ai:ChatMessageChunk` has no field for it - the iterator records it onto the span
-# directly from the raw terminal envelope instead.
+# Builds the final chunk for a `response.completed` / `response.incomplete` event: a chunk carrying only the
+# finish reason, like the last chunk of a Chat Completions stream.
 #
 # + response - The terminal Responses envelope
+# + streamedToolCalls - Whether tool-call fragments were streamed in this response
 # + return - The final normalized chunk
-isolated function buildResponsesTerminalChunk(ResponsesStreamTerminalResponse response) returns ai:ChatMessageChunk {
-    ai:ChatMessageChunk chunk = {role: ai:ASSISTANT, finishReason: mapResponsesFinishReason(response)};
+isolated function buildResponsesTerminalChunk(ResponsesStreamTerminalResponse response, boolean streamedToolCalls = false)
+        returns ai:ChatMessageChunk {
+    ai:FinishReason finishReason = mapResponsesFinishReason(response);
+    // The terminal `output` can be missing or empty even after tool calls were streamed.
+    if finishReason == ai:STOP && streamedToolCalls {
+        finishReason = ai:TOOL_CALLS;
+    }
+    ai:ChatMessageChunk chunk = {role: ai:ASSISTANT, finishReason};
     string? id = response.id;
     if id is string {
         chunk.id = id;
@@ -644,22 +624,10 @@ isolated function buildResponsesTerminalChunk(ResponsesStreamTerminalResponse re
     return chunk;
 }
 
-# Iterator that converts the Azure OpenAI Responses API's Server-Sent Event stream into a stream of normalized
-# `ai:ChatMessageChunk` values.
-#
-# Unlike Chat Completions (which repeats one envelope shape per chunk), the Responses API streams a sequence of
-# differently-shaped, `type`-discriminated events describing item lifecycle (`response.output_item.added`),
-# incremental text/reasoning/tool-argument fragments, and a terminal envelope (`response.completed` /
-# `.failed` / `.incomplete`). This iterator dispatches each event by its `type` and normalizes only the events
-# `chatAsStream`'s contract cares about; every other event type (`response.content_part.added`, the `.done`
-# companion of each `.delta` event, keep-alive comments, ...) is skipped. Each streamed `function_call` output
-# item is assigned a stable `index` (keyed by its `item_id`) the first time it is seen, mirroring how Chat
-# Completions correlates streamed tool-call argument fragments.
-#
-# A payload that is not valid JSON, or that does not bind to the shape its own `type` discriminator promises, is
-# surfaced as an `ai:LlmInvalidResponseError` rather than skipped - skipping it would silently drop answer text
-# or make a whole tool call vanish with no error. Event types this module does not consume are still skipped
-# without inspecting their shape, so new Azure event types remain forward-compatible.
+# Converts the Responses API's event stream into `ai:ChatMessageChunk` values: text, reasoning and tool-call
+# fragments, and a final chunk with the finish reason. Events it doesn't use are skipped. A tool call keeps one
+# `index` across its fragments. A malformed event, a failed response and a refusal end the stream with an error;
+# a stream that ends before the response completed does too, so a cut-off answer never looks complete.
 class ResponsesChunkIterator {
     private final stream<http:SseEvent, error?> sseStream;
     # The span opened by `chatAsStream` / `generateAsStream`. The iterator owns it: a streaming request is not
@@ -715,9 +683,7 @@ class ResponsesChunkIterator {
                 }
                 // A response that never reached `response.completed` / `response.incomplete` was cut short;
                 // returning it as a normal completion would hand the caller a truncated answer that looks complete.
-                ai:Error err = error ai:LlmInvalidResponseError("Model stream ended before the response was complete");
-                self.finish(err);
-                return err;
+                return self.endIncomplete();
             }
             if event is error {
                 // The reason is in the message, not a cause: a query expression over the stream surfaces an
@@ -742,9 +708,7 @@ class ResponsesChunkIterator {
                 }
                 // `[DONE]` before `response.completed` / `response.incomplete` ends a response that never finished,
                 // as the end of the transport would.
-                ai:Error err = error ai:LlmInvalidResponseError("Model stream ended before the response was complete");
-                self.finish(err);
-                return err;
+                return self.endIncomplete();
             }
             json|error payload = trimmedData.fromJsonString();
             if payload is error {
@@ -773,14 +737,17 @@ class ResponsesChunkIterator {
             if result is () {
                 continue;
             }
-            if result.value?.finishReason !is () && self.refusal.length() > 0 {
-                ai:Error err = refusalError(self.refusal);
+            string? refusal = result.value?.finishReason !is () ? self.collectedRefusal() : ();
+            if refusal is string {
+                ai:Error err = refusalError(refusal);
                 self.finish(err);
                 return err;
             }
             self.recordObservations(result.value);
             if self.recordOutput {
-                collectOutput(self.output, result.value);
+                lock {
+                    collectOutput(self.output, result.value);
+                }
             }
             if self.completed {
                 // The terminal chunk: the response is over, so the span is closed and the connection released
@@ -833,7 +800,9 @@ class ResponsesChunkIterator {
             // `ai:ChatMessageChunk` has no field for a refusal; it ends the stream once the response is complete.
             ResponsesStreamTextDelta|error refusalDelta = payload.cloneWithType();
             if refusalDelta is ResponsesStreamTextDelta {
-                self.refusal += refusalDelta.delta;
+                lock {
+                    self.refusal += refusalDelta.delta;
+                }
             }
             return ();
         }
@@ -885,7 +854,7 @@ class ResponsesChunkIterator {
             ResponsesStreamIncompleteDetails? details = response?.incomplete_details;
             string? incompleteReason = details is ResponsesStreamIncompleteDetails ? details.reason : ();
             self.rawFinishReason = incompleteReason ?: response.status;
-            ai:ChatMessageChunk chunk = buildResponsesTerminalChunk(response);
+            ai:ChatMessageChunk chunk = buildResponsesTerminalChunk(response, self.nextToolCallIndex > 0);
             return {value: self.stamp(chunk)};
         }
         if eventType == "response.failed" {
@@ -897,10 +866,13 @@ class ResponsesChunkIterator {
         }
         if eventType == "error" {
             ResponsesStreamErrorEvent|error errorEvent = payload.cloneWithType();
-            if errorEvent is error {
-                return error ai:LlmConnectionError("Error event received from the Responses API stream");
+            if errorEvent is ResponsesStreamErrorEvent {
+                return error ai:LlmConnectionError(truncateForMessage(errorEvent.message));
             }
-            return error ai:LlmConnectionError(errorEvent.message);
+            // Some error events nest the details: `{"type": "error", "error": {"message": ...}}`.
+            string? nestedMessage = streamErrorFrameMessage(payload);
+            return error ai:LlmConnectionError(nestedMessage is string ? truncateForMessage(nestedMessage)
+                : "Error event received from the Responses API stream");
         }
         return ();
     }
@@ -1012,7 +984,7 @@ class ResponsesChunkIterator {
         if result is error {
             log:printDebug("Failed to close the Azure OpenAI Responses SSE stream", result);
         }
-        recordStreamOutput(self.span, self.recordOutput, self.output);
+        recordStreamOutput(self.span, self.recordOutput, self.takeOutput());
         closeStreamSpan(self.span, err);
     }
 
@@ -1021,12 +993,38 @@ class ResponsesChunkIterator {
             return ();
         }
         error? result = self.sseStream.close();
-        recordStreamOutput(self.span, self.recordOutput, self.output);
+        recordStreamOutput(self.span, self.recordOutput, self.takeOutput());
         closeStreamSpan(self.span, result is error ? result : ());
         if result is error {
             return error ai:Error("Error while closing the model stream", result);
         }
         return ();
+    }
+
+    // Takes the collected answer under the lock `next` collects it under, as `close` can run on another strand.
+    private isolated function takeOutput() returns StreamedOutput {
+        lock {
+            StreamedOutput output = self.output;
+            self.output = {};
+            return output;
+        }
+    }
+
+    // Ends a response that stopped before its terminal event: with the refusal, if the model refused, otherwise as
+    // cut short.
+    private isolated function endIncomplete() returns ai:Error {
+        string? refusal = self.collectedRefusal();
+        ai:Error err = refusal is string ? refusalError(refusal)
+            : error ai:LlmInvalidResponseError("Model stream ended before the response was complete");
+        self.finish(err);
+        return err;
+    }
+
+    // Returns the refusal collected so far, if the model refused.
+    private isolated function collectedRefusal() returns string? {
+        lock {
+            return self.refusal.length() > 0 ? self.refusal : ();
+        }
     }
 
     private isolated function isDone() returns boolean {

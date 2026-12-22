@@ -437,24 +437,11 @@ isolated function buildV1ChatBody(chat:ChatCompletionsBody request) returns map<
     }
 }
 
-# Opens a streaming (`stream: true`) Chat Completions request against the configured surface and returns the raw
-# Server-Sent Event stream.
-#
-# The generated `chat:Client` (used for the non-streaming v1 GA path) binds its response to a single value and
-# cannot consume Server-Sent Events, so both surfaces stream through a raw HTTP client:
-#
-# - **v1 GA** (`useV1` is `true`): `streamClient` posts `{serviceUrl}/chat/completions` (`model` kept in the
-#   body). `api-version` is only sent when the caller opted into `preview`/`v1` (`v1ApiVersion`).
-# - **Legacy** (otherwise): `streamClient`, on the legacy base, posts
-#   `{legacyBase}/deployments/{deploymentId}/chat/completions?api-version={apiVersion}`, `model` dropped from the
-#   body.
-#
-# Both routes authenticate with `authHeaders(auth)` (`api-key` for a key, `Authorization: Bearer` for a credential)
-# and set `stream: true` on the request before serializing it.
-# `stream_options.include_usage` is added only where the target surface accepts it: always on v1 GA, and on the
-# legacy surface only from api-version `2024-08-01-preview` onward. Older legacy api-versions reject the whole
-# request with "Unrecognized request argument supplied: stream_options", so there the stream is opened without
-# it and simply carries no usage chunk.
+# Sends a streaming Chat Completions request and returns its Server-Sent Event stream. The request already has
+# `stream` (and, where the surface accepts it, `stream_options`) set. Both surfaces go through a raw HTTP client,
+# since the generated `chat:Client` can't read an event stream: v1 GA posts `{serviceUrl}/chat/completions`, and
+# the legacy surface posts `{legacyBase}/deployments/{deploymentId}/chat/completions?api-version={apiVersion}`
+# without `model` in the body.
 #
 # + streamClient - The raw HTTP client for streaming, on the base of the selected surface
 # + useV1 - `true` to target the v1 GA surface; `false` for the legacy route
@@ -462,17 +449,16 @@ isolated function buildV1ChatBody(chat:ChatCompletionsBody request) returns map<
 # + deploymentId - The Azure deployment ID
 # + apiVersion - The date-based `api-version` used on the legacy route
 # + v1ApiVersion - The `preview`/`v1` api-version to forward on the v1 route, if any
-# + request - The prepared Chat Completions request
+# + request - The prepared streaming Chat Completions request
 # + return - The opened Server-Sent Event stream, or an `ai:Error` on failure
 isolated function postChatCompletionStream(http:Client streamClient, boolean useV1, string|BearerAuth auth,
         string deploymentId, string? apiVersion, string? v1ApiVersion, chat:ChatCompletionsBody request)
         returns stream<http:SseEvent, error?>|ai:Error {
-    request.'stream = true;
-    if useV1 || supportsStreamOptions(apiVersion ?: "") {
-        request.stream_options = {include_usage: true};
+    map<string>|ai:Error headers = authHeaders(auth);
+    if headers is ai:Error {
+        // A failure to get a token is a connection failure, as on the non-streaming path.
+        return error ai:LlmConnectionError("Error while connecting to the model for streaming", headers);
     }
-
-    map<string> headers = check authHeaders(auth);
     http:Response|error response;
     if useV1 {
         map<json> body = check buildV1ChatBody(request);

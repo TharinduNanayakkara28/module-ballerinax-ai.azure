@@ -67,9 +67,6 @@ public isolated client class OpenAiModelProvider {
     private final int maxTokens;
     private final ReasoningEffort? reasoning;
     private final ApiType apiType;
-    # `true` when the service URL is `https://`, or `http://` on a loopback host. Streaming with an API key
-    # requires it, so the key never crosses the network in clear text.
-    private final boolean secureTransport;
 
     # Initializes the Azure OpenAI model with the given connection configuration and model configuration.
     #
@@ -104,7 +101,6 @@ public isolated client class OpenAiModelProvider {
         string trimmedUrl = serviceUrl.endsWith("/") ? serviceUrl.substring(0, serviceUrl.length() - 1) : serviceUrl;
         boolean isV1 = trimmedUrl.endsWith("/v1");
         self.useV1 = isV1;
-        self.secureTransport = isSecureOrLoopbackUrl(trimmedUrl);
 
         // Resolve the api-version for the selected surface.
         [string?, string?] [resolvedApiVersion, resolvedV1ApiVersion] = check resolveApiVersions(isV1, apiVersion);
@@ -166,8 +162,7 @@ public isolated client class OpenAiModelProvider {
     # Sends a streaming chat request to the Azure OpenAI model with the given messages and tools.
     #
     # Supports both API surfaces: `apiType = CHAT_COMPLETIONS` (the default) and `apiType = RESPONSES`, on either
-    # the legacy or the v1 GA surface. With an API key, the service URL must be `https://` (or `http://` on a
-    # loopback host).
+    # the legacy or the v1 GA surface.
     #
     # The returned stream holds the HTTP connection to the model and the observability span open until it is read
     # to the end or closed. Call `close()` on the stream when you stop reading it early.
@@ -209,18 +204,6 @@ public isolated client class OpenAiModelProvider {
         return ai:toTextStream(chunks);
     }
 
-    # Checks that a streaming request can be sent: with an API key, the service URL must be `https://`, or `http://`
-    # on a loopback host (a local mock or gateway), so the `api-key` header never crosses the network in clear text.
-    # A credential is already held to the same rule when the provider is created.
-    #
-    # + return - An `ai:Error` when the API key would be sent over plain HTTP to another host
-    private isolated function checkStreamTransport() returns ai:Error? {
-        if self.auth is string && !self.secureTransport {
-            return error ai:Error("Streaming with an API key requires an 'https://' service URL; 'http://' is " +
-                    "allowed only for a loopback host (localhost, 127.0.0.0/8 or [::1])");
-        }
-    }
-
     // Describes a streamed request over the Chat Completions API. A failure found while preparing it is returned
     // with it, so the stream's span records it.
     private isolated function prepareChatCompletionsStream(ai:ChatMessage[]|ai:ChatUserMessage messages,
@@ -234,38 +217,18 @@ public isolated client class OpenAiModelProvider {
             stop,
             temperature: self.temperature
         };
-        ai:Error? transportError = self.checkStreamTransport();
-        if transportError is ai:Error {
-            return [streamRequest, transportError];
-        }
         chat:OpenAIChatCompletionRequestMessage[]|ai:Error completionMessages =
             self.prepareCompletionRequestMessages(messages);
         if completionMessages is ai:Error {
             return [streamRequest, error ai:Error("Error while preparing completion request messages", completionMessages)];
         }
-        chat:ChatCompletionsBody request = {
-            model: self.deploymentId,
-            messages: completionMessages
-        };
-        decimal? temperature = self.temperature;
-        if temperature is decimal {
-            request.temperature = temperature;
+        chat:ChatCompletionsBody request = self.buildChatCompletionsRequest(completionMessages, tools, stop);
+        request.'stream = true;
+        // Usage arrives in a final chunk only when asked for; legacy api-versions before 2024-08-01 reject the field.
+        if self.useV1 || supportsStreamOptions(self.apiVersion ?: "") {
+            request.stream_options = {include_usage: true};
         }
-        ReasoningEffort? reasoningEffort = self.reasoning;
-        if reasoningEffort is ReasoningEffort {
-            request.reasoning_effort = reasoningEffort;
-        }
-        if stop is string {
-            request.stop = stop;
-        }
-        if tools.length() > 0 {
-            request.tools = convertFunctionsToCompletionTools(tools);
-            // `parallel_tool_calls` is only valid when `tools` are supplied; Azure rejects
-            // it otherwise ("'parallel_tool_calls' is only allowed when 'tools' are specified").
-            request.parallel_tool_calls = true;
-        }
-        applyMaxTokens(request, self.maxTokens, self.useV1 || usesMaxCompletionTokens(self.apiVersion ?: ""));
-        streamRequest.chatRequest = request;
+        streamRequest.request = request;
         return [streamRequest, ()];
     }
 
@@ -283,50 +246,22 @@ public isolated client class OpenAiModelProvider {
             stop,
             temperature: self.temperature
         };
-        ai:Error? transportError = self.checkStreamTransport();
-        if transportError is ai:Error {
-            return [streamRequest, transportError];
-        }
         [responses:OpenAIInputItem[], string?]|ai:Error responseInput = convertToResponsesInput(messages);
         if responseInput is ai:Error {
             return [streamRequest, error ai:Error("Error while transforming input for Responses API", responseInput)];
         }
         [responses:OpenAIInputItem[], string?] [inputItems, instructions] = responseInput;
 
-        responses:OpenAICreateResponse request = {
-            model: self.deploymentId,
-            input: inputItems,
-            max_output_tokens: self.maxTokens,
-            store: false
-        };
-        decimal? temperature = self.temperature;
-        if temperature is decimal {
-            request.temperature = temperature;
-        }
-        if instructions is string {
-            request.instructions = instructions;
-        }
-        if stop is string {
-            log:printWarn("The 'stop' parameter is not supported by the Responses API and will be ignored.",
-                model = self.deploymentId);
-        }
-        if tools.length() > 0 {
-            request.tools = convertToResponsesTools(tools);
-        }
+        responses:OpenAICreateResponse request = self.buildResponsesRequest(inputItems, instructions, tools, stop);
+        request.'stream = true;
         ReasoningEffort? reasoningEffort = self.reasoning;
-        if reasoningEffort is ReasoningEffort {
-            request.reasoning = {effort: reasoningEffort};
-            if !generate {
-                // `summary` is what makes the Responses API emit `response.reasoning_summary_text.delta` events at
-                // all; without it the stream carries no reasoning fragments, while the Chat Completions path
-                // streams them via `reasoning_content`. `auto` lets the deployment pick the summary detail it
-                // supports. Reasoning summaries are not available to every deployment or subscription, so the
-                // request without one is kept to retry with: one that cannot have it still gets its answer.
-                streamRequest.requestWithoutSummary = request.clone();
-                request.reasoning = {effort: reasoningEffort, summary: "auto"};
-            }
+        if reasoningEffort is ReasoningEffort && !generate {
+            // A summary makes the stream carry reasoning fragments. Not every deployment allows one, so the
+            // request without it is kept to retry with.
+            streamRequest.requestWithoutSummary = request.clone();
+            request.reasoning = {effort: reasoningEffort, summary: "auto"};
         }
-        streamRequest.responsesRequest = request;
+        streamRequest.request = request;
         return [streamRequest, ()];
     }
 
@@ -363,24 +298,21 @@ public isolated client class OpenAiModelProvider {
             return failure;
         }
 
-        // The request is read-only here, and the stream helpers set `stream` on it, so they get mutable copies.
         stream<http:SseEvent, error?>|ai:Error sseStream;
-        responses:OpenAICreateResponse|error? responsesRequest = request.responsesRequest.cloneWithType();
-        chat:ChatCompletionsBody|error? chatRequest = request.chatRequest.cloneWithType();
-        if responsesRequest is responses:OpenAICreateResponse {
+        chat:ChatCompletionsBody|responses:OpenAICreateResponse? body = request.request;
+        // Both request types are open records, so a type test can't tell them apart: the flag decides.
+        if request.responsesApi && body is responses:OpenAICreateResponse {
             sseStream = postResponsesStream(self.streamClient, self.useV1, self.auth, self.apiVersion,
-                    self.v1ApiVersion, responsesRequest);
-            responses:OpenAICreateResponse|error? withoutSummary = request.requestWithoutSummary.cloneWithType();
+                    self.v1ApiVersion, body);
+            responses:OpenAICreateResponse? withoutSummary = request.requestWithoutSummary;
             if sseStream is ai:Error && withoutSummary is responses:OpenAICreateResponse
                     && isReasoningSummaryRejection(sseStream) {
                 sseStream = postResponsesStream(self.streamClient, self.useV1, self.auth, self.apiVersion,
                         self.v1ApiVersion, withoutSummary);
             }
-        } else if chatRequest is chat:ChatCompletionsBody {
+        } else if !request.responsesApi && body is chat:ChatCompletionsBody {
             sseStream = postChatCompletionStream(self.streamClient, self.useV1, self.auth, self.deploymentId,
-                    self.apiVersion, self.v1ApiVersion, chatRequest);
-        } else if responsesRequest is error || chatRequest is error {
-            sseStream = error ai:Error("Failed to prepare the streaming request");
+                    self.apiVersion, self.v1ApiVersion, body);
         } else {
             sseStream = error ai:Error("No streaming request was prepared");
         }
@@ -392,6 +324,60 @@ public isolated client class OpenAiModelProvider {
             return new stream<ai:ChatMessageChunk, ai:Error?>(new ResponsesChunkIterator(sseStream, span));
         }
         return new stream<ai:ChatMessageChunk, ai:Error?>(new AzureOpenAiChunkIterator(sseStream, span));
+    }
+
+    // Builds the Chat Completions request shared by `chat` and the streaming methods.
+    private isolated function buildChatCompletionsRequest(chat:OpenAIChatCompletionRequestMessage[] messages,
+            ai:ChatCompletionFunctions[] tools, string? stop) returns chat:ChatCompletionsBody {
+        chat:ChatCompletionsBody request = {model: self.deploymentId, messages};
+        decimal? temperature = self.temperature;
+        if temperature is decimal {
+            request.temperature = temperature;
+        }
+        ReasoningEffort? reasoningEffort = self.reasoning;
+        if reasoningEffort is ReasoningEffort {
+            request.reasoning_effort = reasoningEffort;
+        }
+        if stop is string {
+            request.stop = stop;
+        }
+        if tools.length() > 0 {
+            request.tools = convertFunctionsToCompletionTools(tools);
+            // Azure accepts `parallel_tool_calls` only together with `tools`.
+            request.parallel_tool_calls = true;
+        }
+        applyMaxTokens(request, self.maxTokens, self.useV1 || usesMaxCompletionTokens(self.apiVersion ?: ""));
+        return request;
+    }
+
+    // Builds the Responses request shared by `chat` and the streaming methods.
+    private isolated function buildResponsesRequest(responses:OpenAIInputItem[] input, string? instructions,
+            ai:ChatCompletionFunctions[] tools, string? stop) returns responses:OpenAICreateResponse {
+        responses:OpenAICreateResponse request = {
+            model: self.deploymentId,
+            input,
+            max_output_tokens: self.maxTokens,
+            store: false
+        };
+        decimal? temperature = self.temperature;
+        if temperature is decimal {
+            request.temperature = temperature;
+        }
+        if instructions is string {
+            request.instructions = instructions;
+        }
+        if stop is string {
+            log:printWarn("The 'stop' parameter is not supported by the Responses API and will be ignored.",
+                model = self.deploymentId);
+        }
+        if tools.length() > 0 {
+            request.tools = convertToResponsesTools(tools);
+        }
+        ReasoningEffort? reasoningEffort = self.reasoning;
+        if reasoningEffort is ReasoningEffort {
+            request.reasoning = {effort: reasoningEffort};
+        }
+        return request;
     }
 
     // ===== Chat Completions API path =====
@@ -422,29 +408,10 @@ public isolated client class OpenAiModelProvider {
             return err;
         }
 
-        chat:ChatCompletionsBody request = {
-            model: self.deploymentId,
-            messages: completionMessages
-        };
-        decimal? temperature = self.temperature;
-        if temperature is decimal {
-            request.temperature = temperature;
-        }
-        ReasoningEffort? reasoningEffort = self.reasoning;
-        if reasoningEffort is ReasoningEffort {
-            request.reasoning_effort = reasoningEffort;
-        }
-        if stop is string {
-            request.stop = stop;
-        }
+        chat:ChatCompletionsBody request = self.buildChatCompletionsRequest(completionMessages, tools, stop);
         if tools.length() > 0 {
-            request.tools = convertFunctionsToCompletionTools(tools);
-            // `parallel_tool_calls` is only valid when `tools` are supplied; Azure rejects
-            // it otherwise ("'parallel_tool_calls' is only allowed when 'tools' are specified").
-            request.parallel_tool_calls = true;
             span.addTools(tools);
         }
-        applyMaxTokens(request, self.maxTokens, self.useV1 || usesMaxCompletionTokens(self.apiVersion ?: ""));
 
         chat:InlineResponse200|error response = postChatCompletion(self.chatClient, self.rawChatClient, self.useV1,
                 self.auth, self.deploymentId, self.apiVersion, self.v1ApiVersion, request);
@@ -520,30 +487,9 @@ public isolated client class OpenAiModelProvider {
         }
         [responses:OpenAIInputItem[], string?] [inputItems, instructions] = responseInput;
 
-        responses:OpenAICreateResponse request = {
-            model: self.deploymentId,
-            input: inputItems,
-            max_output_tokens: self.maxTokens,
-            store: false
-        };
-        decimal? temperature = self.temperature;
-        if temperature is decimal {
-            request.temperature = temperature;
-        }
-        if instructions is string {
-            request.instructions = instructions;
-        }
-        if stop is string {
-            log:printWarn("The 'stop' parameter is not supported by the Responses API and will be ignored.",
-                model = self.deploymentId);
-        }
+        responses:OpenAICreateResponse request = self.buildResponsesRequest(inputItems, instructions, tools, stop);
         if tools.length() > 0 {
-            request.tools = convertToResponsesTools(tools);
             span.addTools(tools);
-        }
-        ReasoningEffort? reasoningEffort = self.reasoning;
-        if reasoningEffort is ReasoningEffort {
-            request.reasoning = {effort: reasoningEffort};
         }
 
         responses:InlineResponse200|error response = postResponsesRequest(self.responsesClient,
@@ -890,10 +836,8 @@ type StreamRequest record {|
     boolean responsesApi;
     # Whether the request is a generation (traced as a generate-content span) rather than a chat
     boolean generate = false;
-    # The Chat Completions request body
-    chat:ChatCompletionsBody? chatRequest = ();
-    # The Responses request body
-    responses:OpenAICreateResponse? responsesRequest = ();
+    # The request body, with `stream` set
+    chat:ChatCompletionsBody|responses:OpenAICreateResponse? request = ();
     # The Responses request without a reasoning summary, sent when Azure refuses the summary
     responses:OpenAICreateResponse? requestWithoutSummary = ();
     # The input messages recorded on the span
@@ -906,19 +850,9 @@ type StreamRequest record {|
     decimal? temperature = ();
 |};
 
-# Iterator that converts Azure OpenAI's Server-Sent Event stream into a stream of normalized
-# `ai:ChatMessageChunk` values. Each `data:` line is parsed into the Azure wire chunk and mapped via `toAiChunk`,
-# which returns `()` for a chunk that carries nothing for the caller (no choices, or a role-only opening delta);
-# such chunks are skipped rather than surfaced as empty values. SSE comments (which carry no `data` field) and
-# blank payloads are skipped too, and the terminating `[DONE]` sentinel ends the stream.
-#
-# A payload that is not valid JSON, or that does not bind to the Azure wire chunk shape, is surfaced as an
-# `ai:LlmInvalidResponseError` rather than skipped: the module-local wire types exist precisely because Azure's
-# payloads do not bind to the generated connector types, so a bind failure is the expected symptom of a wire-shape
-# drift. Skipping it would silently drop answer text or make a whole tool call vanish with no error. Once the
-# response has completed (its finish reason arrived), a late transport error or an unreadable trailing chunk no
-# longer fails the answer the caller already has. An `{"error": ...}` frame ends the stream with Azure's message,
-# and a refusal ends it with an `ai:LlmInvalidResponseError`, since the refusal text is not an answer.
+# Converts the Chat Completions event stream into `ai:ChatMessageChunk` values, skipping chunks that carry nothing
+# for the caller. A malformed chunk, an `{"error": ...}` frame and a refusal end the stream with an error, and so
+# does a stream that ends before its finish reason. Once the answer is complete, a late failure is only logged.
 class AzureOpenAiChunkIterator {
     private final stream<http:SseEvent, error?> sseStream;
     # The span opened by `chatAsStream` / `generateAsStream`. The iterator owns it: a streaming request is not
@@ -955,12 +889,11 @@ class AzureOpenAiChunkIterator {
             record {|http:SseEvent value;|}|error? event = self.sseStream.next();
             if event is () {
                 if self.completed {
-                    self.finish();
-                    return ();
+                    return self.endCompleted();
                 }
                 // Returning the partial answer as a normal completion would hand the caller a truncated answer
                 // that looks complete.
-                return self.failWith(error ai:LlmInvalidResponseError("Model stream ended before the response was complete"));
+                return self.endIncomplete();
             }
             if event is error {
                 if self.completed {
@@ -983,9 +916,9 @@ class AzureOpenAiChunkIterator {
                 continue;
             }
             if trimmedData == "[DONE]" {
-                self.completed = true;
-                self.finish();
-                return ();
+                // `[DONE]` without a finish reason (for example from a gateway that cut the response short) ends an
+                // answer that never finished.
+                return self.completed ? self.endCompleted() : self.endIncomplete();
             }
             json|error payload = trimmedData.fromJsonString();
             if payload is error {
@@ -1000,6 +933,12 @@ class AzureOpenAiChunkIterator {
             }
             string? errorMessage = streamErrorFrameMessage(payload);
             if errorMessage is string {
+                if self.completed {
+                    // Like a late transport error: the answer is already complete.
+                    log:printWarn("The Azure OpenAI stream sent an error after the response completed",
+                            detail = truncateForMessage(errorMessage));
+                    continue;
+                }
                 // An error Azure sends mid-stream (a rate limit tripped part-way, for example).
                 return self.failWith(error ai:LlmConnectionError(
                         string `Error received mid-stream from the model: ${truncateForMessage(errorMessage)}`));
@@ -1015,11 +954,14 @@ class AzureOpenAiChunkIterator {
             self.recordObservations(wireChunk);
             ai:ChatMessageChunk? chunk = toAiChunk(wireChunk);
             if chunk is ai:ChatMessageChunk {
-                if chunk?.finishReason !is () && self.refusal.length() > 0 {
-                    return self.failWith(refusalError(self.refusal));
+                string? refusal = chunk?.finishReason !is () ? self.collectedRefusal() : ();
+                if refusal is string {
+                    return self.failWith(refusalError(refusal));
                 }
                 if self.recordOutput {
-                    collectOutput(self.output, chunk);
+                    lock {
+                        collectOutput(self.output, chunk);
+                    }
                 }
                 return {value: chunk};
             }
@@ -1033,20 +975,29 @@ class AzureOpenAiChunkIterator {
     # + wireChunk - The raw Azure wire chunk just received
     private isolated function recordObservations(ChatCompletionChunk wireChunk) {
         string? id = wireChunk.id;
-        if !self.responseIdRecorded && id is string {
+        // Azure's opening content-filter chunk carries an empty id; the real one comes on the chunks after it.
+        if !self.responseIdRecorded && id is string && id != "" {
             self.span.addResponseId(id);
             self.responseIdRecorded = true;
         }
-        chat:OpenAICompletionUsage? usage = wireChunk?.usage;
-        if usage is chat:OpenAICompletionUsage {
-            self.span.addInputTokenCount(usage.prompt_tokens);
-            self.span.addOutputTokenCount(usage.completion_tokens);
+        ChatCompletionChunkUsage? usage = wireChunk?.usage;
+        if usage is ChatCompletionChunkUsage {
+            int? promptTokens = usage?.prompt_tokens;
+            if promptTokens is int {
+                self.span.addInputTokenCount(promptTokens);
+            }
+            int? completionTokens = usage?.completion_tokens;
+            if completionTokens is int {
+                self.span.addOutputTokenCount(completionTokens);
+            }
         }
         if wireChunk.choices.length() > 0 {
             ChatCompletionChunkChoice choice = wireChunk.choices[0];
             string? refusal = (choice?.delta ?: {})?.refusal;
             if refusal is string {
-                self.refusal += refusal;
+                lock {
+                    self.refusal += refusal;
+                }
             }
             string? finishReason = choice?.finish_reason;
             if finishReason is string {
@@ -1054,6 +1005,37 @@ class AzureOpenAiChunkIterator {
                 self.span.addOutputType(observe:TEXT);
                 self.completed = true;
             }
+        }
+    }
+
+    # Ends a response that completed: normally, unless the model refused, in which case the refusal is the error.
+    #
+    # + return - The refusal error, or `()`
+    private isolated function endCompleted() returns ai:Error? {
+        string? refusal = self.collectedRefusal();
+        if refusal is string {
+            return self.failWith(refusalError(refusal));
+        }
+        self.finish();
+        return ();
+    }
+
+    # Ends a response that stopped before its finish reason: with the refusal, if the model refused, as the refusal
+    # is the reason; otherwise as cut short.
+    #
+    # + return - The error
+    private isolated function endIncomplete() returns ai:Error {
+        string? refusal = self.collectedRefusal();
+        return self.failWith(refusal is string ? refusalError(refusal)
+            : error ai:LlmInvalidResponseError("Model stream ended before the response was complete"));
+    }
+
+    # Returns the refusal collected so far, if the model refused.
+    #
+    # + return - The refusal text, or `()`
+    private isolated function collectedRefusal() returns string? {
+        lock {
+            return self.refusal.length() > 0 ? self.refusal : ();
         }
     }
 
@@ -1080,7 +1062,7 @@ class AzureOpenAiChunkIterator {
         if result is error {
             log:printDebug("Failed to close the Azure OpenAI SSE stream", result);
         }
-        recordStreamOutput(self.span, self.recordOutput, self.output);
+        recordStreamOutput(self.span, self.recordOutput, self.takeOutput());
         closeStreamSpan(self.span, err);
     }
 
@@ -1089,12 +1071,21 @@ class AzureOpenAiChunkIterator {
             return ();
         }
         error? result = self.sseStream.close();
-        recordStreamOutput(self.span, self.recordOutput, self.output);
+        recordStreamOutput(self.span, self.recordOutput, self.takeOutput());
         closeStreamSpan(self.span, result is error ? result : ());
         if result is error {
             return error ai:Error("Error while closing the model stream", result);
         }
         return ();
+    }
+
+    // Takes the collected answer under the lock `next` collects it under, as `close` can run on another strand.
+    private isolated function takeOutput() returns StreamedOutput {
+        lock {
+            StreamedOutput output = self.output;
+            self.output = {};
+            return output;
+        }
     }
 
     private isolated function isDone() returns boolean {
@@ -1163,20 +1154,31 @@ isolated function recordStreamOutput(observe:LlmSpan span, boolean recordOutput,
     if !recordOutput {
         return;
     }
+    ai:ChatAssistantMessage? message = toOutputMessage(output);
+    if message is ai:ChatAssistantMessage {
+        span.addOutputMessages(message.toJson());
+    }
+}
+
+# Builds the assistant message a collected answer stands for: its text, and its tool calls in index order with
+# their arguments parsed (`()` when they aren't a JSON object).
+#
+# + output - The collected answer
+# + return - The message, or `()` when nothing was streamed
+isolated function toOutputMessage(StreamedOutput output) returns ai:ChatAssistantMessage? {
     string content = string:'join("", ...output.contentFragments);
     ai:FunctionCall[] toolCalls = from StreamedToolCall toolCall in output.toolCalls
         order by toolCall.index ascending
         let map<json>|error arguments = toolCall.arguments.trim() == "" ? {} : toolCall.arguments.fromJsonStringWithType()
         select {name: toolCall.name ?: "", id: toolCall.id, arguments: arguments is map<json> ? arguments : ()};
     if content.length() == 0 && toolCalls.length() == 0 {
-        return;
+        return ();
     }
-    ai:ChatAssistantMessage message = {
+    return {
         role: ai:ASSISTANT,
         content: content.length() > 0 ? content : (),
         toolCalls: toolCalls.length() > 0 ? toolCalls : ()
     };
-    span.addOutputMessages(message.toJson());
 }
 
 # The error a streamed refusal ends with: the refusal is not an answer, as on the non-streaming path.

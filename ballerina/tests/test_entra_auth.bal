@@ -83,35 +83,48 @@ isolated function respondToAuthResponses(json payload) returns json =>
     payload.tool_choice is error ? getTestResponsesApiChatResponse("Hello from the auth mock")
         : getResponsesGetResultsResponse("{\"result\": 4}");
 
+isolated function isStreamRequest(json payload) returns boolean => payload.'stream == true;
+
+isolated function authChatStream() returns stream<http:SseEvent, error?> =>
+    chatStreamEvents([{content: "Hello from the auth mock"}], "stop").toStream();
+
+isolated function authResponsesStream() returns stream<http:SseEvent, error?> => toSseEvents([
+    {'type: "response.output_text.delta", item_id: "msg_1", delta: "Hello from the auth mock"},
+    {'type: "response.completed", response: {id: "resp_auth", status: "completed", output: []}}
+]).toStream();
+
 listener http:Listener authMockListener = new (8091);
 
 service /openai on authMockListener {
     resource function post deployments/[string deploymentId]/chat/completions(http:Request req,
-            string? api\-version = ()) returns json|http:Unauthorized|error {
+            string? api\-version = ()) returns json|stream<http:SseEvent, error?>|http:Unauthorized|error {
         json payload = check req.getJsonPayload();
         recordAuth(ROUTE_CHAT_LEGACY, req, api\-version, payload);
         if deploymentId == UNAUTHORIZED_DEPLOYMENT {
             return <http:Unauthorized>{body: {'error: {code: "401", message: "Unauthorized"}}};
         }
-        return respondToAuthChat(payload);
+        return isStreamRequest(payload) ? authChatStream() : respondToAuthChat(payload);
     }
 
-    resource function post responses(http:Request req, string? api\-version = ()) returns json|error {
+    resource function post responses(http:Request req, string? api\-version = ())
+            returns json|stream<http:SseEvent, error?>|error {
         json payload = check req.getJsonPayload();
         recordAuth(ROUTE_RESPONSES_LEGACY, req, api\-version, payload);
-        return respondToAuthResponses(payload);
+        return isStreamRequest(payload) ? authResponsesStream() : respondToAuthResponses(payload);
     }
 
-    resource function post v1/chat/completions(http:Request req, string? api\-version = ()) returns json|error {
+    resource function post v1/chat/completions(http:Request req, string? api\-version = ())
+            returns json|stream<http:SseEvent, error?>|error {
         json payload = check req.getJsonPayload();
         recordAuth(ROUTE_CHAT_V1, req, api\-version, payload);
-        return respondToAuthChat(payload);
+        return isStreamRequest(payload) ? authChatStream() : respondToAuthChat(payload);
     }
 
-    resource function post v1/responses(http:Request req, string? api\-version = ()) returns json|error {
+    resource function post v1/responses(http:Request req, string? api\-version = ())
+            returns json|stream<http:SseEvent, error?>|error {
         json payload = check req.getJsonPayload();
         recordAuth(ROUTE_RESPONSES_V1, req, api\-version, payload);
-        return respondToAuthResponses(payload);
+        return isStreamRequest(payload) ? authResponsesStream() : respondToAuthResponses(payload);
     }
 
     resource function post deployments/[string deploymentId]/embeddings(http:Request req,
@@ -217,6 +230,65 @@ function testCredentialV1RoutesKeepTheConnectorWireShape() returns error? {
     RecordedAuth responses = check takeRecordedAuth(ROUTE_RESPONSES_V1);
     test:assertEquals(responses.apiVersion, (), "no api-version unless one is opted into");
     test:assertEquals(check responses.body.model, DEPLOYMENT_ID);
+}
+
+// Streaming sends the bearer token too, on every route, through the raw streaming client.
+@test:Config {groups: ["entra-auth"]}
+function testCredentialStreamingSendsBearerAndNoApiKeyOnAllRoutes() returns error? {
+    foreach RouteCase [route, url, apiVersion, apiType] in routeCases() {
+        MockCredential credential = new;
+        OpenAiModelProvider provider = check new (url, credential, DEPLOYMENT_ID, apiVersion, apiType = apiType,
+            tokenScope = MOCK_SCOPE);
+        stream<ai:ChatMessageChunk, ai:Error?> chunks = check provider->chatAsStream({role: ai:USER, content: "Hi"});
+        string text = "";
+        check from ai:ChatMessageChunk chunk in chunks
+            do {
+                text += chunk?.content ?: "";
+            };
+        test:assertEquals(text, "Hello from the auth mock", route);
+        RecordedAuth streamAuth = check takeRecordedAuth(route);
+        test:assertEquals(streamAuth.authorization, "Bearer " + MOCK_TOKEN, route + ": chatAsStream");
+        test:assertEquals(streamAuth.apiKey, (), route + ": chatAsStream must not send api-key");
+    }
+}
+
+// `generateAsStream` sends the bearer token as well.
+@test:Config {groups: ["entra-auth"]}
+function testCredentialGenerateAsStreamSendsBearer() returns error? {
+    OpenAiModelProvider provider = check new (AUTH_MOCK_URL_V1, new MockCredential(), DEPLOYMENT_ID,
+        tokenScope = MOCK_SCOPE);
+    stream<string, ai:Error?> text = check provider->generateAsStream(`Hi`);
+    string collected = "";
+    check from string fragment in text
+        do {
+            collected += fragment;
+        };
+    test:assertEquals(collected, "Hello from the auth mock");
+    RecordedAuth streamAuth = check takeRecordedAuth(ROUTE_CHAT_V1);
+    test:assertEquals(streamAuth.authorization, "Bearer " + MOCK_TOKEN);
+}
+
+// A failure to get a token is a connection error when streaming, as it is for `chat`.
+@test:Config {groups: ["entra-auth"]}
+function testCredentialStreamingTokenFailureIsAConnectionError() returns error? {
+    OpenAiModelProvider provider = check new (AUTH_MOCK_URL_V1, new FailingCredential(), DEPLOYMENT_ID,
+        tokenScope = MOCK_SCOPE);
+    stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result = provider->chatAsStream({role: ai:USER, content: "Hi"});
+    test:assertTrue(result is ai:LlmConnectionError, result is ai:Error ? result.message() : "the stream opened");
+}
+
+// A stream the endpoint rejects with 401 is a connection error carrying the status.
+@test:Config {groups: ["entra-auth"]}
+function testCredentialStreamingUnauthorizedIsAConnectionError() returns error? {
+    OpenAiModelProvider provider = check new (AUTH_MOCK_URL, new MockCredential(), UNAUTHORIZED_DEPLOYMENT,
+        API_VERSION, tokenScope = MOCK_SCOPE);
+    stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result = provider->chatAsStream({role: ai:USER, content: "Hi"});
+    if result !is ai:LlmConnectionError {
+        test:assertFail("Expected the 401 to fail the stream");
+    }
+    error? cause = result.cause();
+    test:assertTrue(cause is http:ClientRequestError && cause.detail().statusCode == 401, result.message());
+    _ = check takeRecordedAuth(ROUTE_CHAT_LEGACY);
 }
 
 // ===== API-key mode: unchanged, including on hosts that have no derivable scope =====
